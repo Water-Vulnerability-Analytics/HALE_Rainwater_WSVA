@@ -51,29 +51,34 @@ hi_smallest_meeting <- function(size, rel, target, tol = 0) {
   if (any(ok)) min(size[ok]) else NA_real_
 }
 
-#' Day-by-day storage and shortfalls for one rain series and a constant demand
+#' Day-by-day storage, shortfalls and overflow for one rain series and a daily demand
 #'
 #' Same model as `hi_tank_yas()` (single tank, or raw + treated tanks with a filter limit).
-#' @return data.frame with `storage` (gallons at the end of each day, all tanks) and `short`
-#'   (TRUE on days demand was not fully met).
+#' @param D daily demand (gallons): one value for every day, or a vector as long as `p_mm`.
+#' @return data.frame with `storage` (gallons at the end of each day, all tanks), `short`
+#'   (TRUE on days demand was not fully met) and `spill` (TRUE on days the tanks overflowed).
 hi_tank_trace <- function(p_mm, area_m2, S, D, eff = 0.8, gal_per_liter = 0.264172, treated_gal = NULL, filter_gpd = Inf) {
   q <- area_m2 * eff * gal_per_liter
+  D <- rep_len(D, length(p_mm))
   St <- if (is.null(treated_gal)) S else min(treated_gal, S); Sr <- S - St
-  Tt <- St; R <- Sr; v <- numeric(length(p_mm)); short <- logical(length(p_mm))
+  Tt <- St; R <- Sr; v <- numeric(length(p_mm)); short <- logical(length(p_mm)); spill <- logical(length(p_mm))
   for (t in seq_along(p_mm)) {
     if (is.null(treated_gal)) {
-      Y <- min(D, Tt); Tt <- min(Tt + p_mm[t] * q, S) - Y
+      Y <- min(D[t], Tt); spill[t] <- Tt + p_mm[t] * q > S; Tt <- min(Tt + p_mm[t] * q, S) - Y
     } else {
-      Y <- min(D, Tt); Tt <- Tt - Y
-      R <- min(R + p_mm[t] * q, Sr)
+      Y <- min(D[t], Tt); Tt <- Tt - Y
+      spill[t] <- R + p_mm[t] * q > Sr; R <- min(R + p_mm[t] * q, Sr)
       Fl <- min(filter_gpd, R, St - Tt); R <- R - Fl; Tt <- Tt + Fl
     }
-    short[t] <- Y < D - 1e-9; v[t] <- R + Tt
+    short[t] <- Y < D[t] - 1e-9; v[t] <- R + Tt
   }
-  data.frame(storage = v, short = short)
+  data.frame(storage = v, short = short, spill = spill)
 }
 
-#' Days on which the tanks fall short of a constant daily demand
+#' Overflow events per year: runs of consecutive days on which the tanks overflowed
+hi_spill_events <- function(spill) { r <- rle(spill); sum(r$values) / (length(spill) / 365.25) }
+
+#' Days on which the tanks fall short of a daily demand (constant, or one value per day)
 hi_shortfall_days <- function(p_mm, area_m2, S, D, eff = 0.8, gal_per_liter = 0.264172, treated_gal = NULL, filter_gpd = Inf) {
   hi_tank_trace(p_mm, area_m2, S, D, eff, gal_per_liter, treated_gal, filter_gpd)$short
 }
