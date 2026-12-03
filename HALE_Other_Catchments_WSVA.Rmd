@@ -1,0 +1,208 @@
+---
+title: "Water for People: Supplementary Assessment of the Other Rain-Catchment Systems at Haleakalā National Park"
+author: ""
+date: "`r format(Sys.Date(), '%B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+    self_contained: true
+    fig_caption: true
+    theme: flatly
+  word_document:
+    toc: true
+    toc_depth: 2
+    fig_caption: true
+---
+
+<!--
+Supplement to HALE_Summit_WSVA.Rmd. Knitting this file reproduces the supplement. All data
+compilation, analysis and figures are in HALE_Other_Catchments_Processing.Rmd, knit first as a
+child; its appendix is printed at the end. Assumptions are set in the constants chunk and are
+marked {{ASSUMPTION}} in the text.
+-->
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, dpi = 150, fig.align = "center")
+```
+
+```{css, echo = FALSE}
+.cf1 { color: #9A9EE5; font-weight: 600; }
+.cf2 { color: #E10720; font-weight: 600; }
+```
+
+```{r constants, include = FALSE}
+source("setup.R")
+# ---- Settings and assumptions ----------------------------------------------------------
+park <- "HALE"
+C_eff <- 0.8                                   # {{ASSUMPTION}} share of rain on a roof that reaches its tank (as in the main report)
+use_rate <- c(Low = 1, Typical = 2, High = 3)   # {{ASSUMPTION}} gallons per person-night at the cabins and tent areas
+staff_gpd <- c(Low = 5, Typical = 10, High = 20) # {{ASSUMPTION}} gallons per day at each ranger cabin
+dem_yrs <- 2022:2025                           # years of overnight stays averaged for demand (as in the main report)
+rerun_downloads <- FALSE                       # TRUE: re-download this supplement's own inputs
+wet_months <- c(11L, 12L, 1:4)                 # Hawaiʻi wet season, Nov-Apr
+days_in_month <- c(31, 28.25, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+gal_per_liter <- 0.264172
+options(hi.fig_dir = file.path("data", "park", park, "Figs"))
+theme_cf <- theme_bw(base_size = 10) +
+  theme(strip.background = element_rect(fill = "gray95"), strip.text = element_text(colour = "black", face = "bold"),
+        legend.position = "bottom")
+fig_ids <- c("map", "chg", "rel")
+tab_ids <- c("systems", "rain", "roofs", "ratings")
+fref <- function(id) paste("Figure", match(id, fig_ids))
+tref <- function(id) paste("Table", match(id, tab_ids))
+fcap <- function(id, text) paste0(fref(id), ": ", text)
+tcap <- function(id, text) paste0(tref(id), ": ", text)
+assume <- function(x) paste0("{{ASSUMPTION: ", x, "}}")
+figs <- list(); tabs <- list()
+```
+
+```{r run-processing, include = FALSE}
+processing_md <- knitr::knit_child("HALE_Other_Catchments_Processing.Rmd", envir = knitr::knit_global(), quiet = TRUE)
+```
+
+```{r values, include = FALSE}
+C <- function(s, f, mm, what = "pct") oc_chg[site == s & cf == f & m == mm][[what]]   # change at a site
+P <- function(x) paste0(num(abs(x), 0), "%")
+OBS <- function(s) int(obs_mean_in[site == s]$inch)
+RO <- function(r) int(rel_obs[[r]])
+RA <- function(r, f) int(R_adj(r, f))
+TD <- function(r, lv = "Typical") demand_ann[roof == r & level == lv]$gal / 365.25
+T95 <- function(r, f) int(tank95[roof == r & run == f & level == "Typical"]$tank95)
+RT <- function(r, f) tabs$ratings[System == r][[if (f == "cf1") "Climate Future 1" else "Climate Future 2"]]
+# Statements written into the text
+stopifnot(C("Haleakalā Visitor Center", "cf1", "dry_mm", "p") < 0.05, C("Haleakalā Visitor Center", "cf2", "dry_mm", "p") < 0.05,
+          all(oc_chg[m == "rain_days"]$pct < 0), all(abs(oc_chg[site == "Haleakalā Visitor Center" & m == "dry_mm"]$pct) > 20), all(abs(oc_chg[site == "Haleakalā Visitor Center" & m == "dry_mm"]$pct) < 30), all(oc_chg[m == "rain_days" & cf == "cf2"]$p < 0.05),
+          C("Palikū", "cf2", "cdd_dry") > 50, C("Hōlua", "cf2", "cdd_dry") > 30, abs(C("Kapalaoa", "cf2", "cdd_dry")) < 10,
+          RT("Palikū ranger cabin", "cf2") == "Low", RT("Kapalaoa visitor cabin", "cf2") == "Low",
+          RT("Hōlua ranger cabin", "cf2") == "Moderate", RT("Palikū visitor cabin", "cf2") == "Moderate",
+          rel_obs[["Hōlua ranger cabin"]] >= 95, R("Palikū visitor cabin", "present", "High") < 50,
+          oc_bias[site == "Kapalaoa"]$cdd_dry_ratio > 1.4, oc_bias[site == "Palikū"]$cdd_dry_ratio > 1.4)
+```
+
+# Executive Summary
+
+This supplementary assessment finds that the roof catchments at Haleakalā National Park's (HALE) three wilderness cabins can meet typical use on nearly all days today, but that the two smallest systems, the Hōlua ranger cabin and the Palikū visitor cabin, would fall short more often under both of the park's late-century climate futures. It accompanies the Water Supply Vulnerability Assessment (WSVA) of the Summit District Water System and uses the same climate futures and methods.
+
+To develop these results, we corrected daily rain from the Hawaiʻi Regional Climate Model at each cabin and at the summit, for a present-day simulation (`r min(hr_wys)`–`r max(hr_wys)`) and for <span class="cf1">Climate Future 1 (RCP 4.5)</span> and <span class="cf2">Climate Future 2 (RCP 8.5)</span> (2080–2099), and ran a daily tank model for each roof that feeds a tank, treating the roof as the tank's only source. Use at the cabins is not recorded, so it was estimated from overnight stays.
+
+Both futures bring fewer rain days to every site, and <span class="cf2">Climate Future 2</span> lengthens the longest dry-season dry spell by `r P(C("Hōlua", "cf2", "cdd_dry"))` at Hōlua and `r P(C("Palikū", "cf2", "cdd_dry"))` at Palikū. With its `r int(roofs[roof == "Hōlua ranger cabin"]$tank_gal)`-gallon tank, the Hōlua ranger cabin, whose roof is its only source, would meet typical use on about `r RA("Hōlua ranger cabin", "cf1")`% and `r RA("Hōlua ranger cabin", "cf2")`% of days, against `r RO("Hōlua ranger cabin")`% today; the Palikū visitor cabin's `r int(roofs[roof == "Palikū visitor cabin"]$tank_gal)`-gallon tank, about `r RA("Palikū visitor cabin", "cf1")`% and `r RA("Palikū visitor cabin", "cf2")`%, against `r RO("Palikū visitor cabin")`%. The Kapalaoa and Palikū ranger cabins change little. At the Haleakalā Visitor Center, whose parking-lot catchment flushes the public toilets, dry-season rain falls by about a quarter in both futures; neither that system nor the historic frontcountry system can be rated without records of their catchments and use.
+
+Immediate actions would confirm which cabin roofs fill tanks, confirm the Palikū tank sizes, and record tank levels and use at each cabin. Near-term actions would add storage at the Hōlua ranger cabin and the Palikū visitor cabin, and longer-term actions would document the summit storm-water and historic systems so they can be assessed (see Recommendations).
+
+# Scope and Systems
+
+This supplement covers the park's water systems, other than the Summit District drinking-water system, that rely on rain or runoff (`r tref("systems")`; `r fref("map")`). None supplies drinking water: the cabin systems are posted as non-potable, and the other two supply toilets. The cabin systems draw mainly on a spring (Hōlua visitor cabin and Kapalaoa) or a small dam (Palikū), with roof catchment as a supplement; the Hōlua ranger cabin depends on its roof alone (NPS Water Supply Database [WSD], 2026). Storage records disagree at Palikū. The WSD lists a 500-gallon poly tank inside a redwood tank at the visitor cabin and 5,000- and 1,000-gallon tanks above the ranger cabin, whereas the NPS Facility Management Software System (FMSS, 2026) lists a 5,000-gallon tank at the visitor cabin and 500- and 10,000-gallon tanks at the ranger cabin. This supplement uses the WSD sizes `r assume("tank sizes")`. Park staff have also noted that several crater cabins do not capture roof water, without naming which (NPS, 2024a). The roofs modeled here are those the WSD describes as feeding tanks; which of them actually do so has not been confirmed `r assume("roofs that fill tanks")`.
+
+```{r tab-systems}
+knitr::kable(tabs$systems, caption = tcap("systems", "The park's rain- and runoff-fed systems other than the Summit District drinking-water system (WSD, 2026; FMSS, 2026; NPS, 2024a). FMSS system numbers in parentheses."))
+```
+
+```{r fig-map, fig.width = figs$map$w, fig.height = figs$map$h, fig.cap = fcap("map", "The systems in this supplement, over mean annual rain from the HCDP rain maps, and the park boundary.")}
+figs$map$p
+```
+
+# Rain at the Sites
+
+The cabins at Hōlua and Kapalaoa lie in the rain shadow, at about `r OBS("Hōlua")` inches per year, and the summit at about `r OBS("Haleakalā Visitor Center")`, whereas Palikū, at the crater's wetter eastern end, receives about `r OBS("Palikū")` (HCDP rain maps; `r tref("rain")`). Both futures reduce the number of rain days at every site, by `r P(min(abs(oc_chg[m == "rain_days" & cf == "cf2"]$pct)))`–`r P(max(abs(oc_chg[m == "rain_days" & cf == "cf2"]$pct)))` in <span class="cf2">Climate Future 2</span> (`r fref("chg")`). The longest dry-season dry spell lengthens most at Palikū and Hōlua in <span class="cf2">Climate Future 2</span>, and least at Kapalaoa. At the summit, dry-season rain falls by `r P(C("Haleakalā Visitor Center", "cf1", "dry_mm"))` and `r P(C("Haleakalā Visitor Center", "cf2", "dry_mm"))`, the largest dry-season loss of the four sites. Because the same weather years are replayed in each run, these are changes in a warmer climate, not forecasts; they bound a plausible range rather than predict it (Lawrence et al., 2021).
+
+```{r tab-rain}
+knitr::kable(tabs$rain, align = "llrrr", caption = tcap("rain", paste0("Observed mean annual rain (HCDP rain maps) and the change in each measure's yearly average, late century vs. the present-day simulation, corrected model rain, Hawaiʻi water years ", min(hr_wys), "–", max(hr_wys), ". * Significant (paired t-test, p < 0.05).")))
+```
+
+```{r fig-chg, fig.width = figs$chg$w, fig.height = figs$chg$h, fig.cap = fcap("chg", "Change in each measure at each site, late century vs. the present-day simulation (corrected model rain). Pale bars: not significant (paired t-test, p ≥ 0.05).")}
+figs$chg$p
+```
+
+# Roof Catchments and Tanks
+
+The four roofs that the WSD describes as feeding tanks cover `r int(min(roofs$area_ft2))`–`r int(max(roofs$area_ft2))` square feet (`r tref("roofs")`). The tank model shows how often each tank would meet the day's use if the roof were its only source, which is the case at the Hōlua ranger cabin and a stress test elsewhere, since the springs and the Palikū dam depend on the same rain. Because the corrected simulation has fewer rain days and longer dry spells than observed at Kapalaoa and Palikū, the results below start from each tank's performance on observed rain and apply each future's modeled change.
+
+- **Hōlua ranger cabin:** the smallest roof and the only source. Typical use of `r int(TD("Hōlua ranger cabin"))` gallons per day `r assume("use rates")` is met on `r RO("Hōlua ranger cabin")`% of days today, and about `r RA("Hōlua ranger cabin", "cf1")`% and `r RA("Hōlua ranger cabin", "cf2")`% in the futures. Meeting it on 95% of days in <span class="cf2">Climate Future 2</span> would take about `r T95("Hōlua ranger cabin", "cf2")` gallons of storage in the model, against `r int(roofs[roof == "Hōlua ranger cabin"]$tank_gal)`. Park staff note that water below the sink level of this tank cannot be used (NPS, 2024a), so its usable storage, and its reliability, are lower than modeled here.
+- **Palikū visitor cabin:** the tank also serves the tent area. Typical use of about `r int(TD("Palikū visitor cabin"))` gallons per day is met on `r RO("Palikū visitor cabin")`% of days today, and about `r RA("Palikū visitor cabin", "cf1")`% and `r RA("Palikū visitor cabin", "cf2")`% in the futures; about `r T95("Palikū visitor cabin", "cf2")` gallons would restore 95% in <span class="cf2">Climate Future 2</span>, a conservative figure because the model's dry spells there are longer than observed. With every bed and tent space full (`r int(TD("Palikū visitor cabin", "High"))` gallons per day), the roof alone meets use on fewer than half of days even in the present-day simulation.
+- **Kapalaoa visitor cabin and Palikū ranger cabin:** reliability stays near or above 95% in both futures (`r fref("rel")`).
+
+```{r tab-roofs}
+knitr::kable(tabs$roofs, align = "llrrrrrrr", caption = tcap("roofs", paste0("The roofs the WSD describes as feeding a tank, treated as the tank's only source. Roof: OpenStreetMap footprint. Harvest: present-day simulation, ", C_eff * 100, "% collection efficiency. Days met: share of days typical use is fully met with the listed tank, on observed rain (HCDP, ", min(hr_wys), "–", max(hr_wys), ") and in the model runs. ", assume("tank sizes; use rates"))))
+```
+
+```{r fig-rel, fig.width = figs$rel$w, fig.height = figs$rel$h, fig.cap = fcap("rel", "Share of days typical use is fully met, by tank size, roof as the only source, corrected model rain. Dashed lines: listed tanks; dotted lines: 80% and 95%.")}
+figs$rel$p
+```
+
+# Storm-Water and Historic Systems
+
+At the Haleakalā Visitor Center, rain from the summit road and parking lot enters three street-gutter inlets and is stored in cisterns that hold `r int(hvc_store[["operating"]])` gallons in operation; a 250,000-gallon cistern and a 100,000-gallon tank are listed as not ready (FMSS, 2026). The water flushes the visitor center's public toilets, and in the dry season it is supplemented with water hauled from the historic frontcountry system's 100,000-gallon tank (NPS, 2024a). That historic system, with its concrete tank and five redwood tanks (`r int(hist_store[["redwood"]])` gallons), is filled by gravity from stream runoff and springs (FMSS, 2026); the park has proposed restoring it as a non-potable supply for firefighting and lining its redwood tanks (NPS, 2024a). The projected `r num(min(abs(oc_chg[site == "Haleakalā Visitor Center" & m == "dry_mm"]$pct)), 0)`–`r P(max(abs(oc_chg[site == "Haleakalā Visitor Center" & m == "dry_mm"]$pct)))` loss of dry-season rain at the summit would increase reliance on hauling. Neither system's catchment area, spring flows or use is recorded, so neither can be rated.
+
+# Vulnerability Summary
+
+Each system received a rating of Low, Moderate, High, or More information needed, with the same meanings as in the main report. Low indicates supply is likely adequate in nearly all years with minor management adjustments; Moderate indicates deficits are likely in some years or seasons, which proactive monitoring, storage buffers, or demand management could address; and High indicates chronic or multi-year shortfalls are likely, which would call for infrastructure changes, new water sources, or reduced demand. For the roofs, the rating follows the share of days typical use is met with the listed tank: Low at 95% or more, Moderate at 80–95% and High below 80% `r assume("rating thresholds")` (`r tref("ratings")`).
+
+```{r tab-ratings}
+knitr::kable(tabs$ratings, caption = tcap("ratings", "Summary of vulnerability ratings for the two late-century climate futures."))
+```
+
+# Recommendations
+
+We recommend the following actions to address the vulnerabilities identified in this supplement. They are organized by timeline `r assume("timeline for each action")`.
+
+## Immediate
+
+- **Tank Records:** Confirming which cabin roofs capture water, which tank each fills, and each tank's size and usable volume would resolve the differences between the WSD and FMSS at Palikū and replace the assumptions used here.
+- **Use and Levels:** Logging tank levels at each cabin during the dry season, and noting when water must be packed in, would replace the estimated use.
+
+## Near Term (3–5 Years)
+
+- **Cabin Storage:** Adding storage at the Hōlua ranger cabin and the Palikū visitor cabin would maintain reliability in both futures; `r fref("rel")` gives the size needed.
+- **Spring and Dam Flows:** Measuring flow at the Hōlua and Kapalaoa springs and the Palikū dam in the dry season would show how much the roofs must carry when those sources decline.
+
+## Longer Term (More Than 5 Years)
+
+- **Summit Storm Water:** Recording the catchment area, the cisterns in service and toilet use at the Haleakalā Visitor Center would allow that system to be assessed.
+- **Historic System:** Documenting the historic frontcountry system's sources and storage, as the park considers restoring it for firefighting (NPS, 2024a), would allow it to be assessed.
+
+# Open Science Policy
+
+We are committed to open science principles, ensuring transparency in our research process. All analyses described in this report are available at the project's GitHub repository: <https://github.com/Water-Vulnerability-Analytics/HALE_Rainwater_WSVA>
+
+# Provisions
+
+Views, statements, findings, conclusions, recommendations, and data in this report do not necessarily reflect views and policies of the National Park Service, US Department of the Interior. Mention of trade names or commercial products does not constitute endorsement or recommendation for use by the US Government.
+
+# References
+
+Fewkes, A., & Butler, D. (2000). Simulating the performance of rainwater collection and reuse systems using behavioural models. Building Services Engineering Research and Technology, 21(2), 99–106.
+
+Lawrence, D. J., Runyon, A. N., Gross, J. E., Schuurman, G. W., & Miller, B. W. (2021). Divergent, plausible, and relevant climate futures for near- and long-term resource planning. Climatic Change, 167(3), 38.
+
+Lenderink, G., Buishand, A., & van Deursen, W. (2007). Estimates of future discharges of the river Rhine using two scenario methodologies: Direct versus delta approach. Hydrology and Earth System Sciences, 11(3), 1145–1159.
+
+Longman, R. J., Frazier, A. G., Newman, A. J., Giambelluca, T. W., et al. (2019). High-resolution gridded daily rainfall and temperature for the Hawaiian Islands (1990–2014). Journal of Hydrometeorology, 20(3), 489–508.
+
+Mitchell, V. G. (2007). How important is the selection of computational analysis method to the accuracy of rainwater tank behaviour modelling? Hydrological Processes, 21(21), 2850–2861.
+
+NPS (2023). Climate futures for Haleakalā National Park (April 13, 2023). National Park Service Climate Change Response Program.
+
+NPS (2024a). Climate change vulnerability assessment of Haleakalā National Park natural and cultural resources and built assets (draft, version April 26, 2024; in response to NPS Technical Assistance Request #19956). National Park Service.
+
+NPS (2025). National Park Service visitor use statistics. <https://irma.nps.gov/Stats/>
+
+NPS Facility Management Software System (FMSS). (2026). Asset detail report, Haleakalā National Park, data as of October 28, 2026. National Park Service. Internal database.
+
+NPS Water Supply Database (WSD). (2026). Water system records, Haleakalā National Park. National Park Service. Internal database.
+
+OpenStreetMap contributors. (2026). OpenStreetMap. <https://www.openstreetmap.org> (accessed October 2026).
+
+Recreation Information Database (RIDB). (2026). RIDB full export: facilities, campsites and campsite attributes. <https://ridb.recreation.gov/download>
+
+Teutschbein, C., & Seibert, J. (2012). Bias correction of regional climate model simulations for hydrological climate-change impact studies: Review and evaluation of different methods. Journal of Hydrology, 456–457, 12–29. <https://doi.org/10.1016/j.jhydrol.2012.05.052>
+
+Wang, Y. (2017). Final report: Cloud water interception in Hawaiʻi: Building spatial pattern maps for the present-day climate and projected changes by the later 21st century using the Hawaiʻi Regional Climate Model (USGS agreement G15AP00166). International Pacific Research Center, University of Hawaiʻi. <https://www.sciencebase.gov/catalog/item/5a623f5de4b06e28e9c3d8b9>
+
+Zhang, C. (2017). Very fine resolution dynamically downscaled climate data for Hawaii. U.S. Geological Survey ScienceBase. <https://doi.org/10.21429/1vke-9325>
+
+```{r print-appendix, results = "asis"}
+cat(processing_md, sep = "\n")
+```

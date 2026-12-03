@@ -1,0 +1,343 @@
+<!--
+Child document of HALE_Other_Catchments_WSVA.Rmd, the supplement to the Summit District WSVA
+(HALE_Summit_WSVA.Rmd). It holds all data compilation, analysis and figures for the park's other
+rain-catchment systems, and renders the supplement's appendix. The supplement knits it first
+(knitr::knit_child) so its text can use the results, then prints it at the end. It uses the same
+data stores and the same method as the main report (corrected HRCM runs, daily tank model).
+-->
+
+```{r oc-download, include = FALSE}
+# ---- Inputs ------------------------------------------------------------------------------
+# Shared with the main report (read, not re-downloaded): the NPS Water Supply Database (WSD;
+# internal), the HCDP daily rain maps (hi_datasets/HALE/), the HRCM hourly rain for the 3 x 3
+# cells around every WSD point (hi_datasets/HALE_hrcm/), NPS visitor statistics and the
+# recreation.gov (RIDB) facility tables, and the NPS Park Tiles basemap saved for Figure 1 of the
+# main report. Specific to this supplement:
+#  - OpenStreetMap building footprints near the cabins (get_osm_buildings(), archived with the first
+#    four-system WSVA in archive/functions/src/; cached at f_osm);
+#  - HRCM hourly rain for the 3 x 3 cells around the Haleakalā Visitor Center (hrcm_hvc_dir), whose
+#    WSD point plots at headquarters, so the main report's store has no model rain at the summit.
+f_boundary <- file.path("hi_datasets", paste0(park, "_park_boundary.gpkg"))
+ridb_dir <- file.path("data", "park", park, "RIDBFullExport_V1_CSV")
+nex_dir <- file.path("hi_datasets", park)
+hrcm_dir <- file.path("hi_datasets", paste0(park, "_hrcm"))
+hrcm_hvc_dir <- file.path("hi_datasets", paste0(park, "_hrcm_hvc"))
+f_visits <- file.path("hi_datasets", paste0(park, "_visitation_monthly.parquet"))
+f_osm <- file.path("hi_datasets", paste0(park, "_osm_buildings.gpkg"))
+hr_runs <- c(present = "maui_present", cf1 = "maui_rcp45", cf2 = "maui_rcp85")
+read_gpkg <- function(f) { x <- sf::st_read(f, quiet = TRUE); sf::st_geometry(x) <- "geometry"; x }
+wsd <- get_wsd(conus = FALSE) %>% dplyr::filter(park_unit == park)
+ridb <- hi_ridb_capacity(ridb_dir, anchor_facility = "Hosmer Grove",
+                         places = c(Holua = "Hōlua", Paliku = "Palikū", Kapalaoa = "Kapalaoa"))
+hvc <- ridb$fac[grepl("Haleakal.* Visitor Center", FacilityName) & !grepl("Headquarters", FacilityName)][1]
+hvc_pt <- sf::st_sf(site = "HVC", geometry = sf::st_sfc(sf::st_point(c(hvc$FacilityLongitude, hvc$FacilityLatitude)), crs = 4326))
+if (rerun_downloads || !file.exists(f_osm)) {
+  source(file.path("archive", "functions", "src", "get_osm_buildings.R"))
+  unlink(f_osm)
+  get_osm_buildings(wsd %>% dplyr::filter(wsd_system_id %in% c("HALE_WS_003", "HALE_WS_004", "HALE_WS_005")),
+                    radius_m = 250, cache = f_osm)
+}
+hi_hrcm_download(hvc_pt, hrcm_hvc_dir, runs = unname(hr_runs), id_col = "site", n = 3, overwrite = rerun_downloads)
+```
+
+```{r oc-systems, include = FALSE}
+# ---- The systems ----------------------------------------------------------------------------
+# Sites for rain: each cabin at its catchment roof (OpenStreetMap footprint centroid; the WSD
+# points have location confidence "Low"), the summit visitor center at its recreation.gov location.
+# HRCM blocks: the 3 x 3 cells around each cabin system's WSD point (within 0.5 km of the roofs)
+# and around the visitor center.
+osm <- read_gpkg(f_osm)
+# Roofs that feed a tank, from the WSD system descriptions (Hōlua: the visitor cabin is spring-fed,
+# the ranger cabin "Hilton" is rain-fed only; Kapalaoa: roof supplements the spring; Palikū: roofs
+# supplement the dam at both cabins). Tank sizes: see `tanks` below.
+roof_def <- data.table::data.table(
+  roof = c("Hōlua ranger cabin", "Kapalaoa visitor cabin", "Palikū visitor cabin", "Palikū ranger cabin"),
+  site = c("Hōlua", "Kapalaoa", "Palikū", "Palikū"),
+  osm_id = c(527117480, 441996065, 527118949, 527118950),
+  users = c("staff", "visitors", "visitors", "staff"),
+  tank_gal = c(1000, 500, 500, 6000),
+  role = c("Only source", "Supplements the spring", "Supplements the dam", "Supplements the dam"))
+roofs <- merge(roof_def, data.table::as.data.table(sf::st_drop_geometry(osm))[, .(osm_id = as.numeric(osm_id), area_m2)], by = "osm_id")
+stopifnot(nrow(roofs) == nrow(roof_def))
+roofs[, `:=`(roof = factor(roof, roof_def$roof), area_ft2 = area_m2 * 10.7639)]
+data.table::setorder(roofs, roof)
+roof_xy <- sf::st_coordinates(sf::st_centroid(sf::st_geometry(sf::st_transform(osm[match(roofs$osm_id, as.numeric(osm$osm_id)), ], 4326))))
+site_def <- data.table::data.table(site = c("Hōlua", "Kapalaoa", "Palikū", "Haleakalā Visitor Center"),
+                                   hr_id = c("HALE_WS_005", "HALE_WS_003", "HALE_WS_004", "HVC"),
+                                   hr_dir = c(hrcm_dir, hrcm_dir, hrcm_dir, hrcm_hvc_dir),
+                                   lon = c(roof_xy[roofs$roof == "Hōlua ranger cabin", 1], roof_xy[roofs$roof == "Kapalaoa visitor cabin", 1],
+                                           mean(roof_xy[roofs$site == "Palikū", 1]), hvc$FacilityLongitude),
+                                   lat = c(roof_xy[roofs$roof == "Hōlua ranger cabin", 2], roof_xy[roofs$roof == "Kapalaoa visitor cabin", 2],
+                                           mean(roof_xy[roofs$site == "Palikū", 2]), hvc$FacilityLatitude))
+sites_sf <- sf::st_as_sf(site_def, coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+site_levels <- site_def$site
+# Storage recorded for each system. FMSS (2026) asset records (asset numbers in brackets) and the WSD.
+#  Hōlua (UT-15): 5,000-gal redwood tank at the visitor cabin [184745], 1,000-gal redwood tank at the
+#    ranger cabin "Hilton" [1487778], three concrete catchment basins [1762611]; the WSD lists no storage.
+#  Kapalaoa (UT-12): 500-gal redwood tank at the cabin [1123033] and three 1,000-gal redwood tanks on the
+#    hillside about 1/4 mile away on the Sliding Sands Trail [283626], with plastic liner tanks [1123054];
+#    the WSD lists four tanks, no sizes, and a poly tank at the cabin "supplemented by rain catchment".
+#  Palikū (UT-13 visitor cabin, UT-14 ranger cabin): FMSS lists a 5,000-gal redwood tank at the visitor
+#    cabin [283627], and a 500-gal tank [1123177] and a 10,000-gal "non-contributing" tank [283628] at the
+#    ranger cabin; the WSD lists a 500-gal poly tank inside a redwood tank at the visitor cabin, and
+#    5,000- and 1,000-gal redwood tanks above the ranger cabin (6,500 gal in all). The model uses the WSD
+#    sizes, which describe the tanks that hold water: the poly tank inside the redwood tank, and the two
+#    ranger-cabin tanks. {{ASSUMPTION}}
+#  Haleakalā Visitor Center storm water (UT-02): rain from the summit road and parking lot enters three
+#    street-gutter inlets [1012978-80] and is stored in two 20,000-gal steel tanks (1982) [1012518-19] and a
+#    50,000-gal concrete cistern (1996) [397983], all operating; a 250,000-gal concrete cistern (2016)
+#    [1440649] and a 100,000-gal steel tank (2020) [1529875] are listed as "not ready".
+#  Historic frontcountry system (UT-11): a 100,000-gal concrete tank, 32 ft across and 21 ft high, relined
+#    in 2012 [1243634]; redwood tanks of 11,500 gal (Headquarters Water Tank 1, 1939) [398090], 7,100 gal
+#    (1942) [398091] and 9,100 gal (1937) [398092]; and the two McGee Springs tanks, 4,800 and 3,100 gal,
+#    built by the military in 1941 [398093-94]. "All tanks are filled by gravity feed from stream runoff
+#    and springs" (FMSS note on 398093).
+hvc_store <- c(operating = 2 * 20000 + 50000, not_ready = 250000 + 100000)
+hist_store <- c(concrete = 100000, redwood = 11500 + 7100 + 9100 + 4800 + 3100)
+```
+
+```{r oc-rain, include = FALSE}
+# ---- Observed rain at each site: HCDP daily rain maps, 3 x 3 cells (250 m) ------------------
+nex_cells <- arrow::read_parquet(file.path(nex_dir, "_cells.parquet"))
+nex <- arrow::open_dataset(nex_dir)
+sc <- hi_site_cells(sites_sf, nex_cells, id_col = "site", n = 3)
+obs <- hi_site_daily(nex %>% dplyr::filter(variable == "pr", scenario == "observed", cell_id %in% !!sc$cell_id), sc, id_col = "site")
+data.table::setorder(obs, site, date)
+obs[, `:=`(wy = hi_water_year(year, month), wet = month %in% wet_months)]
+base_wy <- obs[site == site_levels[1], .(n = .N), by = wy][n >= 365]$wy           # complete water years
+obs_mean_in <- obs[wy %in% base_wy, .(mm = sum(pr, na.rm = TRUE) / mean(!is.na(pr))), by = .(site, wy)][
+  , .(inch = mean(mm) / 25.4), by = site]
+
+# ---- Model rain: HRCM present-day simulation and the two late-century runs -------------------
+# Mean of the 3 x 3 cells around each site, summed to Hawaiʻi Standard Time days; a day missing some
+# hours is filled from its valid hours, scaled to 24 (as in the main report).
+hr_wys <- 1991:2009
+hr_days <- seq(as.Date(paste0(min(hr_wys) - 1, "-11-01")), as.Date(paste0(max(hr_wys), "-10-31")), by = "day")
+hr_site <- function(s) {
+  d <- site_def[site == s]
+  id_col <- if (d$hr_id == "HVC") "site" else "wsd_system_id"
+  cells <- data.table::fread(file.path(d$hr_dir, "_cells.csv"))[get(id_col) == d$hr_id, .(we, sn)]
+  stopifnot(nrow(cells) == 9)
+  data.table::rbindlist(lapply(names(hr_runs), function(r) {
+    x <- data.table::as.data.table(arrow::read_parquet(file.path(d$hr_dir, paste0(hr_runs[[r]], ".parquet"))))
+    h <- merge(cells, x, by = c("we", "sn"))[, .(rain_mm = mean(rain_mm)), by = time_utc]
+    h[, date := as.Date(time_utc - 3600 - 10 * 3600, tz = "UTC")]
+    dd <- h[, .(n_valid = sum(!is.na(rain_mm)), mm = sum(rain_mm, na.rm = TRUE)), by = date][date %in% hr_days]
+    stopifnot(nrow(dd) == length(hr_days), all(dd$n_valid >= 6))
+    dd[, .(site = s, run = r, date, pr = mm * 24 / n_valid, n_valid)]
+  }))
+}
+hr_daily <- data.table::rbindlist(lapply(site_levels, hr_site))
+hr_daily[, month := as.integer(format(date, "%m"))][, `:=`(wy = hi_water_year(as.integer(format(date, "%Y")), month), wet = month %in% wet_months)]
+hr_part_n <- hr_daily[n_valid < 24, .N, by = .(site, run)]
+# Correct the model's rain amounts at each site: one factor per season, set so the present-day
+# simulation's mean rain equals observed rain at the same site over the same water years; the same
+# factors apply to both futures (as in the main report).
+obs_hr <- obs[wy %in% hr_wys]
+stopifnot(!anyNA(obs_hr$pr), all(obs_hr[, .N, by = site]$N == length(hr_days)))
+hr_k <- merge(obs_hr[, .(obs = mean(pr)), by = .(site, wet)], hr_daily[run == "present", .(model = mean(pr)), by = .(site, wet)],
+              by = c("site", "wet"))[, k := obs / model]
+hr_daily <- merge(hr_daily, hr_k[, .(site, wet, k)], by = c("site", "wet"))[, `:=`(pr_raw = pr, pr = pr * k)]
+data.table::setorder(hr_daily, site, run, date)
+# Per water year, the measures that matter for a small tank (a rain day is >= 1 mm)
+wy_stats <- function(d) d[order(date)][, .(ann = sum(pr), dry_mm = sum(pr[!wet]), rain_days = sum(pr >= 1),
+                                         cdd_dry = hi_longest_run(pr[!wet] < 1), heavy = sum(pr >= 25.4)), by = wy]
+oc_meas <- c(ann = "Annual rain", dry_mm = "Dry-season rain (May-Oct)", rain_days = "Rain days (≥ 0.04 in)",
+             cdd_dry = "Longest dry-season dry spell", heavy = "Heavy-rain days (≥ 1 in)")
+hr_wy <- hr_daily[, wy_stats(.SD), by = .(site, run)]
+obs_wy_s <- obs_hr[, wy_stats(.SD), by = site]
+# Change in each future vs. the present-day simulation, paired t-test across the same weather years
+oc_chg <- data.table::rbindlist(lapply(site_levels, function(s) data.table::rbindlist(lapply(c("cf1", "cf2"), function(f)
+  data.table::rbindlist(lapply(names(oc_meas), function(m) {
+    a <- hr_wy[site == s & run == "present"][order(wy)][[m]]; b <- hr_wy[site == s & run == f][order(wy)][[m]]
+    data.table::data.table(site = s, cf = f, m = m, present = mean(a), future = mean(b), pct = 100 * (mean(b) / mean(a) - 1),
+                           p = stats::t.test(b, a, paired = TRUE)$p.value) }))))))
+# How the corrected present-day simulation compares with observed rain at each site, 1991-2009
+oc_bias <- merge(hr_wy[run == "present", lapply(.SD, mean), by = site, .SDcols = names(oc_meas)],
+                 obs_wy_s[, lapply(.SD, mean), by = site, .SDcols = names(oc_meas)], by = "site", suffixes = c("_mod", "_obs"))
+for (m in names(oc_meas)) oc_bias[, (paste0(m, "_ratio")) := get(paste0(m, "_mod")) / get(paste0(m, "_obs"))]
+```
+
+```{r oc-demand, include = FALSE}
+# ---- Demand on each roof's tank --------------------------------------------------------------
+# No use is recorded at the cabins. Visitor use: NPS monthly overnight stays, averaged over
+# dem_yrs, split among places by recreation.gov capacity. Assumed split: BackcountryCampers = the
+# wilderness tent areas at Hōlua and Palikū; MiscellaneousOvernightStays = the three cabins
+# {{ASSUMPTION}}. At Palikū the visitor-cabin tank also serves the tent area through the outside
+# faucet (WSD). Rates per person-night and staff use are assumptions {{ASSUMPTION}}.
+vis <- data.table::as.data.table(arrow::read_parquet(f_visits))
+cap <- ridb$cap_place
+cap_of <- function(pl, ty) cap[place == pl & type == ty, sum(people)]
+use_m <- vis[Year %in% dem_yrs, .(tent = mean(BackcountryCampers), cabin = mean(MiscellaneousOvernightStays)), by = .(month = as.integer(Month))][order(month)]
+pn <- data.table::data.table(month = use_m$month,
+  `Palikū visitor cabin` = use_m$cabin * cap_of("Palikū", "Cabin") / cap[type == "Cabin", sum(people)] +
+    use_m$tent * cap_of("Palikū", "Tent") / cap[type == "Tent", sum(people)],
+  `Kapalaoa visitor cabin` = use_m$cabin * cap_of("Kapalaoa", "Cabin") / cap[type == "Cabin", sum(people)])
+cap_night <- c(`Palikū visitor cabin` = cap_of("Palikū", "Cabin") + cap_of("Palikū", "Tent"), `Kapalaoa visitor cabin` = cap_of("Kapalaoa", "Cabin"))
+dem_levels <- c("Low", "Typical", "High")
+demand <- data.table::rbindlist(lapply(levels(roofs$roof), function(r) {
+  g <- if (roofs[roof == r]$users == "visitors") {
+    list(Low = pn[[r]] / days_in_month * use_rate[["Low"]], Typical = pn[[r]] / days_in_month * use_rate[["Typical"]],
+         High = rep(cap_night[[r]] * use_rate[["High"]], 12))           # every bed and tent space full, every night
+  } else lapply(staff_gpd, rep, 12)
+  data.table::data.table(roof = r, month = rep(1:12, 3), level = rep(dem_levels, each = 12), gpd = unlist(g[dem_levels]))
+}))
+demand[, `:=`(roof = factor(roof, levels(roofs$roof)), level = factor(level, dem_levels))]
+demand_ann <- demand[, .(gal = sum(gpd * days_in_month[month]), peak_gpd = max(gpd)), by = .(roof, level)]
+```
+
+```{r oc-tank, include = FALSE}
+# ---- Daily tank model on each roof, roof as the only source -----------------------------------
+# The main report's yield-after-spillage model (hi_tank_yas(); Fewkes and Butler 2000; Mitchell
+# 2007), one tank, full at the start; storage carries over from day to day. Rain: each corrected
+# run at the roof's site, 1991-2009. The roof is treated as the tank's only source, a stress test of
+# what the roof alone could supply if the spring or dam failed.
+runs <- c("present", "cf1", "cf2")
+series <- data.table::CJ(site = unique(roofs$site), run = runs, sorted = FALSE)
+P <- sapply(seq_len(nrow(series)), function(i) hr_daily[site == series$site[i] & run == series$run[i]][order(date)]$pr)
+cal_month <- as.integer(format(hr_days, "%m"))
+dem_keys <- demand[, .N, by = .(roof, level)][, dem_id := .I]
+DM <- sapply(seq_len(nrow(dem_keys)), function(i) demand[roof == dem_keys$roof[i] & level == dem_keys$level[i]][order(month)]$gpd[cal_month])
+tank_grid <- sort(unique(c(signif(10^seq(log10(50), log10(30000), length.out = 50), 2), roofs$tank_gal)))
+sims <- data.table::CJ(roof = levels(roofs$roof), run = runs, level = dem_levels, tank_gal = tank_grid, sorted = FALSE)
+sims <- merge(sims, roofs[, .(roof = as.character(roof), site, area_m2)], by = "roof")
+sims[, series_id := match(paste(site, run), paste(series$site, series$run))]
+sims[, dem_id := match(paste(roof, level), paste(dem_keys$roof, dem_keys$level))]
+sims <- hi_tank_yas(P, DM, sims, eff = C_eff)
+sims[, `:=`(roof = factor(roof, levels(roofs$roof)), level = factor(level, dem_levels), run = factor(run, runs))]
+rel_exist <- merge(sims, roofs[, .(roof, tank_gal)], by = c("roof", "tank_gal"))
+tank95 <- sims[, .(tank95 = hi_smallest_meeting(tank_gal, rel_time, 95)), by = .(roof, run, level)]
+# Check: the same tanks on the rain observed at each site over the same days (HCDP), typical demand
+rel_obs <- sapply(levels(roofs$roof), function(r) { s <- roofs[roof == r]$site
+  tr <- hi_tank_trace(obs_hr[site == s][order(date)]$pr, roofs[roof == r]$area_m2, roofs[roof == r]$tank_gal,
+                      demand[roof == r & level == "Typical"][order(month)]$gpd[cal_month], eff = C_eff)
+  100 * mean(!tr$short) })
+# Roof harvest per year and annual demand-to-supply (D:S) ratio, typical demand
+harvest <- merge(hr_daily[, .(mm = sum(pr) / length(hr_wys)), by = .(site, run)], roofs[, .(roof, site, area_m2)], by = "site",
+                 allow.cartesian = TRUE)[, gal := mm * area_m2 * C_eff * gal_per_liter]
+ds <- merge(harvest, demand_ann[level == "Typical", .(roof, dem = gal)], by = "roof")[, ds := dem / gal]
+R <- function(r, ru, lv = "Typical") rel_exist[roof == r & run == ru & level == lv]$rel_time
+# The corrected present-day simulation has fewer rain days and longer dry-season dry spells than observed at
+# Kapalaoa and Palikū (oc_bias), which understates small-tank reliability there. Ratings therefore start from
+# the reliability on observed rain and apply each future's modeled change (future minus present-day simulation).
+R_adj <- function(r, ru) min(100, rel_obs[[r]] + R(r, ru) - R(r, "present"))
+# Ratings (supplement's rule, {{ASSUMPTION}}): share of days the typical demand is met with the recorded
+# tank, roof only: Low >= 95%, Moderate 80-95%, High < 80%.
+rate <- function(x) data.table::fcase(x >= 95, "Low", x >= 80, "Moderate", default = "High")
+```
+
+```{r oc-figures, include = FALSE}
+cf_lab <- c(present = paste0("Present-day simulation (", min(hr_wys), "–", max(hr_wys), ")"),
+            cf1 = "Climate Future 1 (RCP 4.5)", cf2 = "Climate Future 2 (RCP 8.5)")
+cf_cols <- c(present = "#7f7f7f", cf1 = "#9A9EE5", cf2 = "#E10720")     # as in the main report
+# ---- Figure: the systems on NPS Park Tiles, with mean annual rain (HCDP, 1991-2025) -------------
+obs_wyg <- hi_wy_grid(nex %>% dplyr::filter(variable == "pr", scenario == "observed"))
+obs_wyg[n_na > 0, mm := mm * n / (n - n_na)]
+mean_r <- hi_wy_raster(obs_wyg, nex_cells, sort(obs_wyg[, .(n = max(n)), by = wy][n >= 365]$wy))
+rain_df <- terra::as.data.frame(terra::project(mean_r, "EPSG:3857"), xy = TRUE); names(rain_df)[3] <- "pr_mm"
+park_m <- sf::st_transform(read_gpkg(f_boundary), 3857)
+tiles <- terra::rast(file.path("hi_datasets", paste0(park, "_nps_park_light_wide2.tif")))   # saved for the main report's Figure 1
+pts_m <- sf::st_transform(rbind(
+  sf::st_sf(lab = c("Hōlua cabins", "Kapalaoa cabin", "Palikū cabins"), kind = "Cabin roof catchment",
+            geometry = sf::st_geometry(sites_sf[1:3, ])),
+  sf::st_sf(lab = "Haleakalā Visitor Center\n(storm-water cisterns)", kind = "Storm-water catchment", geometry = sf::st_geometry(hvc_pt))), 3857)
+xy_m <- sf::st_coordinates(pts_m)
+lab_dt <- data.table::data.table(lab = pts_m$lab, x = xy_m[, 1], y = xy_m[, 2], dx = c(3800, -1500, 4200, 2600), dy = c(4200, -3800, 3800, -7600))
+bb <- sf::st_bbox(park_m); xl <- c(bb[["xmin"]] - 4500, bb[["xmax"]] + 500); yl <- c(bb[["ymin"]] - 500, bb[["ymax"]] + 2500)
+p_map <- ggplot() + geom_nps_basemap(tiles) +
+  geom_raster(data = rain_df, aes(x, y, fill = pr_mm / 25.4), alpha = 0.7) +
+  scale_fill_gradientn("Mean annual rain,\n1991-2025 (in)", colours = c("#F3E3C3", "#C9D8A8", "#7DB8A6", "#3C8DA3", "#23557E", "#1B2F59"),
+                       trans = "log10", limits = c(30, 240), breaks = c(30, 60, 120, 240), labels = c("<30", "60", "120", ">240"), oob = scales::squish) +
+  geom_sf(data = park_m, fill = NA, color = "#3b2a1a", linewidth = 0.6) +
+  geom_segment(data = lab_dt, aes(x = x, y = y, xend = x + dx, yend = y + dy), linewidth = 0.3, color = "grey25") +
+  geom_sf(data = pts_m, aes(shape = kind), size = 4.5, fill = "#F2A900", stroke = 0.9) +
+  scale_shape_manual(NULL, values = c("Cabin roof catchment" = 21, "Storm-water catchment" = 22)) +
+  geom_label(data = lab_dt, aes(x + dx, y + dy, label = lab), size = 4, lineheight = 0.95, linewidth = 0.15,
+             label.padding = grid::unit(0.15, "lines"), fill = scales::alpha("white", 0.92)) +
+  coord_sf(crs = 3857, expand = FALSE, xlim = xl, ylim = yl) + labs(x = NULL, y = NULL) +
+  theme_void(base_size = 13) + theme(legend.position = "bottom", legend.box = "horizontal") +
+  guides(fill = guide_colorbar(order = 2, barwidth = grid::unit(10, "lines")), shape = guide_legend(order = 1, ncol = 1))
+figs$map <- list(p = p_map + patchwork::plot_annotation(caption = paste0("Basemap: NPS Park Tiles. Cabins: roof footprints from OpenStreetMap. Visitor center: recreation.gov.\n",
+                                                                          "Rain: HCDP rain maps, Hawaiʻi water years 1991-2025."),
+                                                        theme = theme(plot.caption = element_text(size = 8, hjust = 0))), w = 9, h = 6.6)
+save_fig(figs$map$p, "Other_map", 9, 6.6)
+
+# ---- Figure: change in each measure at each site, late century vs. the present-day simulation ----
+hc <- oc_chg[m != "heavy", .(site = factor(site, rev(site_levels)), cf = factor(cf_lab[cf], cf_lab[2:3]), meas = factor(oc_meas[m], oc_meas[1:4]), pct, sig = p < 0.05)]
+p_chg <- ggplot(hc, aes(pct, site, fill = cf)) + geom_vline(xintercept = 0, color = "grey40") +
+  geom_col(aes(alpha = sig), position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = paste0(ifelse(pct > 0, "+", ""), round(pct), "%"), hjust = ifelse(pct >= 0, -0.15, 1.15)), position = position_dodge(width = 0.75), size = 2.6) +
+  facet_wrap(~ meas, ncol = 2, scales = "free_x") + scale_fill_manual(NULL, values = stats::setNames(cf_cols[2:3], cf_lab[2:3])) +
+  scale_alpha_manual(NULL, values = c(`TRUE` = 1, `FALSE` = 0.35), labels = c(`TRUE` = "Significant (p < 0.05)", `FALSE` = "Not significant")) +
+  scale_x_continuous(expand = expansion(mult = 0.35)) + labs(x = "Change, late century vs. present-day simulation (%)", y = NULL) +
+  theme_cf + theme(legend.box = "vertical")
+figs$chg <- list(p = p_chg, w = 8, h = 6.2); save_fig(p_chg, "Other_rain_change", 8, 6.2)
+
+# ---- Figure: share of days demand is met, by tank size (roof as the only source) ----------------
+rel_d <- sims[level == "Typical"][, run_lab := factor(cf_lab[as.character(run)], cf_lab)]
+p_rel <- ggplot(rel_d, aes(tank_gal, rel_time, color = run_lab)) +
+  geom_hline(yintercept = c(80, 95), linetype = "dotted", color = "grey50") +
+  geom_vline(data = roofs, aes(xintercept = tank_gal), linetype = "dashed", color = "grey30") +
+  geom_line(linewidth = 0.8) + facet_wrap(~ roof, ncol = 2) +
+  scale_x_log10(labels = scales::comma, breaks = c(100, 300, 1000, 3000, 10000, 30000)) +
+  scale_color_manual(NULL, values = stats::setNames(cf_cols, cf_lab)) +
+  labs(x = "Tank size (gallons, log scale)", y = "Days with demand fully met (%)") + theme_cf + guides(color = guide_legend(nrow = 1))
+figs$rel <- list(p = p_rel, w = 8, h = 6); save_fig(p_rel, "Other_tank_reliability", 8, 6)
+```
+
+```{r oc-tables, include = FALSE}
+# ---- Table: the systems --------------------------------------------------------------------------
+gal <- function(x) paste(int(x), "gal")
+tabs$systems <- data.table::data.table(
+  System = c("Hōlua cabins (UT-15)", "Kapalaoa cabin (UT-12)", "Palikū cabins (UT-13, UT-14)", "Haleakalā Visitor Center storm water (UT-02)", "Historic frontcountry system (UT-11)"),
+  Sources = c("Spring (visitor cabin); ranger-cabin roof (only source for the ranger cabin)", "Spring; cabin roof", "Small concrete dam; both cabin roofs",
+              "Summit road and parking lot, three street-gutter inlets", "Stream runoff and springs, including McGee Springs"),
+  Storage = c(paste0("Visitor cabin ", gal(5000), "; ranger cabin ", gal(1000), " (FMSS)"),
+              paste0("Cabin ", gal(500), "; three ", gal(1000), " tanks on the hillside (FMSS)"),
+              paste0("Visitor cabin ", gal(500), " poly tank in a redwood tank; ranger cabin ", gal(5000), " and ", gal(1000), " (WSD). FMSS lists 5,000; 500 and 10,000 gal"),
+              paste0(gal(hvc_store[["operating"]]), " operating; ", gal(hvc_store[["not_ready"]]), " listed as not ready (FMSS)"),
+              paste0(gal(hist_store[["concrete"]]), " concrete tank; five redwood tanks, ", gal(hist_store[["redwood"]]), " (FMSS)")),
+  Use = c("Cabin, tent area and ranger cabin; non-potable", "Cabin; non-potable, bleach every two weeks", "Cabins and tent area; non-potable",
+          "Toilet flushing at the visitor center", "Non-potable; filled for the summit toilets in the dry season"))
+# ---- Table: rain at each site --------------------------------------------------------------------
+fmt <- function(x, p) paste0(ifelse(round(x) > 0, "+", ""), round(x), "%", ifelse(p < 0.05, "*", ""))
+tabs$rain <- data.table::dcast(oc_chg[m %in% c("ann", "dry_mm", "rain_days", "cdd_dry"), .(site, m = oc_meas[m], cf, v = fmt(pct, p))],
+                               site + m ~ cf, value.var = "v")
+tabs$rain <- merge(tabs$rain, obs_mean_in[, .(site, obs = paste(int(inch), "in"))], by = "site")
+tabs$rain[, site := factor(site, site_levels)][, m := factor(m, oc_meas)]
+data.table::setorder(tabs$rain, site, m)
+tabs$rain[duplicated(site), obs := ""]
+tabs$rain <- tabs$rain[, .(Site = ifelse(duplicated(site), "", as.character(site)), `Observed rain, 1991–2025` = obs, Measure = m,
+                           `Climate Future 1` = cf1, `Climate Future 2` = cf2)]
+# ---- Table: the roofs ---------------------------------------------------------------------------
+tabs$roofs <- roofs[, .(Roof = as.character(roof), Role = role, `Roof (ft²)` = int(area_ft2), `Tank (gal)` = int(tank_gal),
+  `Typical demand (gal/day)` = sapply(roof, function(r) int(demand_ann[roof == r & level == "Typical"]$gal / 365.25)),
+  `Harvest (gal/yr)` = sapply(roof, function(r) sig(harvest[roof == r & run == "present"]$gal, 2)),
+  `Days met, observed rain` = sapply(roof, function(r) paste0(int(rel_obs[[r]]), "%")),
+  `Days met, model (present / CF1 / CF2)` = sapply(roof, function(r) paste0(int(R(r, "present")), " / ", int(R(r, "cf1")), " / ", int(R(r, "cf2")), "%")),
+  `Tank for 95%, CF2 (gal)` = sapply(roof, function(r) { x <- tank95[roof == r & run == "cf2" & level == "Typical"]$tank95; if (is.na(x)) "> 30,000" else int(x) }))]
+# ---- Table: ratings ------------------------------------------------------------------------------
+tabs$ratings <- data.table::data.table(
+  System = c(as.character(roofs$roof), "Haleakalā Visitor Center storm water", "Historic frontcountry system"),
+  `Climate Future 1` = c(sapply(roofs$roof, function(r) rate(R_adj(r, "cf1"))), "More information needed", "More information needed"),
+  `Climate Future 2` = c(sapply(roofs$roof, function(r) rate(R_adj(r, "cf2"))), "More information needed", "More information needed"),
+  Basis = c(sapply(roofs$roof, function(r) paste0("Typical demand met on about ", int(R_adj(r, "cf1")), "% and ", int(R_adj(r, "cf2")), "% of days with the ", int(roofs[roof == r]$tank_gal), "-gallon tank, roof only (", int(rel_obs[[r]]), "% on observed rain)")),
+            "Catchment area and toilet use not recorded", "Spring and stream flows, location and use not recorded"))
+```
+
+# Appendix: Methods and Data
+
+**Rain.** Observed rain at each site is the mean of the nine HCDP rain-map cells (250 m) around it (Longman et al., 2019), Hawaiʻi water years `r min(base_wy)`–`r max(base_wy)`. Each cabin is placed at its roof (OpenStreetMap footprint) and the visitor center at its recreation.gov location, because the WSD points have location confidence "Low". Future rain is the Hawaiʻi Regional Climate Model (HRCM; Zhang, 2017), the same three runs as in the main report: the present-day simulation of `r min(hr_wys) - 1`–`r max(hr_wys)` weather and two late-century (2080–2099) runs under RCP 4.5 and RCP 8.5 (Wang, 2017; NPS, 2023). For each site, hourly rain is averaged over the 3 x 3 model cells (0.8 km) around it and summed to days. At each site, every run's daily rain is multiplied by one factor for the wet season and one for the dry season, set so the present-day simulation's mean rain equals observed rain at that site over Hawaiʻi water years `r min(hr_wys)`–`r max(hr_wys)` (linear scaling; Lenderink et al., 2007; Teutschbein and Seibert, 2012). The factors range from `r num(min(hr_k$k), 2)` to `r num(max(hr_k$k), 2)`. After correction, the present-day simulation has `r num(min(oc_bias$rain_days_ratio), 2)`–`r num(max(oc_bias$rain_days_ratio), 2)` times the observed rain days and `r num(min(oc_bias$cdd_dry_ratio), 2)`–`r num(max(oc_bias$cdd_dry_ratio), 2)` times the observed longest dry-season dry spell. Changes are each future's yearly average against the present-day simulation's, tested with a paired t-test across the `r length(hr_wys)` water years.
+
+**Roofs and tanks.** Roof areas are OpenStreetMap building footprints (OpenStreetMap contributors, 2026), not field-checked. Which roofs feed a tank, and the tank sizes, come from the WSD and FMSS (2026); where they differ (Palikū), the model uses the WSD sizes `r assume("tank sizes")`. The park's climate assessment notes that "several crater cabins don't have roof water capture" and that water below sink level in the Hōlua ranger cabin's tank cannot be used (NPS, 2024a); neither is reflected in the model, because the cabins and volumes are not named. Collection efficiency is `r C_eff * 100`%, as in the main report `r assume("collection efficiency")`.
+
+**Demand.** No use is recorded at the cabins. Visitor use is the NPS monthly overnight stays for `r min(dem_yrs)`–`r max(dem_yrs)` (NPS, 2025), split among the three cabins and two tent areas by their recreation.gov capacity (RIDB, 2026): miscellaneous overnight stays are taken as cabin stays and backcountry campers as tent stays `r assume("overnight-stay categories")`. At Palikū the visitor-cabin tank also serves the tent area through the outside faucet (WSD). Use is `r use_rate[["Low"]]`, `r use_rate[["Typical"]]` or `r use_rate[["High"]]` gallons per person-night for low, typical and high demand, with high demand at full capacity every night; each ranger cabin uses `r staff_gpd[["Low"]]`, `r staff_gpd[["Typical"]]` or `r staff_gpd[["High"]]` gallons per day `r assume("use rates")`.
+
+**Tank model.** The main report's daily yield-after-spillage model (Fewkes and Butler, 2000; Mitchell, 2007), with one tank that starts full and carries its storage from day to day. Each roof is treated as its tank's only source, so the results show what the roof alone could supply if the spring or dam failed. Reliability is the share of days on which the day's demand is fully met.
+
+**Limitations.** At Kapalaoa and Palikū the corrected present-day simulation has `r num(oc_bias[site == "Kapalaoa"]$rain_days_ratio, 2)` and `r num(oc_bias[site == "Palikū"]$rain_days_ratio, 2)` times the observed rain days and `r num(oc_bias[site == "Kapalaoa"]$cdd_dry_ratio, 2)` and `r num(oc_bias[site == "Palikū"]$cdd_dry_ratio, 2)` times the observed longest dry-season dry spell, which understates the reliability of small tanks there. The ratings therefore start from each tank's reliability on observed rain over the same days and apply each future's modeled change (future minus present-day simulation) `r assume("rating method")`; the model's tank sizes for 95% reliability are conservative at those two sites. Over several years, the model's droughts are milder than observed (main report, Appendix B), which matters less for tanks that hold weeks of use. Springs, the Palikū dam and the historic system's stream sources are not modeled, because no flow records were found. The visitor center's catchment area and toilet use are not recorded.
+
+**Code.**`r if (!knitr::is_html_output()) " The code is shown in the HTML version of this report and is in HALE_Other_Catchments_Processing.Rmd."`
+
+```{r oc-code, ref.label = c("oc-download", "oc-systems", "oc-rain", "oc-demand", "oc-tank", "oc-figures", "oc-tables"), eval = FALSE, echo = knitr::is_html_output()}
+```

@@ -28,13 +28,14 @@ options(hi.fig_dir = file.path("data", "park", park, "Figs"))
 theme_cf <- theme_bw(base_size = 9) +
   theme(strip.background = element_rect(fill = "gray95"), strip.text = element_text(colour = "black", face = "bold"),
         legend.position = "bottom")
-fig_ids <- c("map", "trend", "shadow", "hrcm", "hrcm_ts", "monthly", "visits", "demand", "storage", "need", "storms", "cells")
-tab_ids <- c("bluf", "trend", "hrcm", "use")
+fig_ids <- c("map", "trend", "visits", "demand", "hrcm", "monthly", "storage", "need", "rain2026", "storms", "shadow", "cells", "storage_fut")
+tab_ids <- c("trend", "hrcm", "vuln", "fire", "use", "bias")
 fref <- function(id) paste("Figure", match(id, fig_ids))
 tref <- function(id) paste("Table", match(id, tab_ids))
 fcap <- function(id, text) paste0(fref(id), ": ", text)
 tcap <- function(id, text) paste0(tref(id), ": ", text)
 assume <- function(x) paste0("{{ASSUMPTION: ", x, "}}")
+sqmi <- function(km2) km2 * 0.386102                                   # km² -> square miles
 figs <- list(); tabs <- list()
 ```
 
@@ -57,6 +58,8 @@ f_stations <- file.path("hi_datasets", paste0(park, "_ghcnd_stations.gpkg"))    
 f_gauge_prcp <- file.path("hi_datasets", paste0(park, "_ghcnd_prcp.parquet"))     # their daily rain
 hrcm_dir <- file.path("hi_datasets", paste0(park, "_hrcm"))                       # regional climate model, hourly rain
 f_visits <- file.path("hi_datasets", paste0(park, "_visitation_monthly.parquet")) # NPS visitor statistics
+f_tmean <- file.path("hi_datasets", paste0(park, "_hcdp_tmean_month.csv"))       # HCDP monthly mean temperature at the catchment
+f_hcdp_st <- file.path("hi_datasets", paste0(park, "_hcdp_station_daily.csv"))   # HCDP daily station rain (HaleNet HN-151 and others)
 f_res <- file.path("hi_datasets", paste0(park, "_ridb_reservations.parquet"))     # recreation.gov reservations
 f_oni <- file.path("hi_datasets", "noaa_oni.txt")                                 # Oceanic Niño Index (El Niño / La Niña)
 f_pdo <- file.path("hi_datasets", "noaa_pdo.txt")                                 # Pacific Decadal Oscillation index
@@ -175,6 +178,18 @@ nex <- arrow::open_dataset(nex_dir)
 sc <- hi_site_cells(summit_pt, nex_cells, id_col = "system", n = 3)
 # hi_site_daily(): reads those cells from the store and averages them into one daily rain series (mm)
 obs <- hi_site_daily(nex %>% dplyr::filter(variable == "pr", scenario == "observed", cell_id %in% !!sc$cell_id), sc)
+# Monthly mean temperature at the same cells (HCDP monthly temperature maps; Longman et al. 2019), for the
+# visits test in proc-demand; read from the HCDP API when rerun_downloads is TRUE or the file is missing
+if (rerun_downloads || !file.exists(f_tmean)) {
+  terra::setGDALconfig("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR"); terra::setGDALconfig("CPL_VSIL_CURL_ALLOWED_EXTENSIONS", ".tif")
+  sc_xy <- as.matrix(merge(sc, data.table::as.data.table(nex_cells)[, .(cell_id, lon, lat)], by = "cell_id")[, .(lon, lat)])
+  tm_url <- "https://api.hcdp.ikewai.org/files/download/production/temperature/mean/month/statewide/data_map"
+  tm_ym <- data.table::CJ(year = 1990:demand_end, month = 1:12)
+  data.table::fwrite(tm_ym[, .(tmean_c = mean(terra::extract(terra::rast(sprintf("/vsicurl/%s/%d/temperature_mean_month_statewide_data_map_%d_%02d.tif",
+    tm_url, year, year, month)), sc_xy)[[1]])), by = .(year, month)], f_tmean)
+}
+tm <- data.table::fread(f_tmean)
+tm_anom_sd <- stats::sd(tm$tmean_c - stats::ave(tm$tmean_c, tm$month))   # typical departure of a month from its normal (°C)
 data.table::setorder(obs, date)
 # hi_water_year(): Hawaiʻi water year, Nov-Oct, named for the year it ends (Nov 2024 -> 2025)
 obs[, `:=`(wy = hi_water_year(year, month), season = data.table::fifelse(month %in% wet_months, "wet", "dry"))]
@@ -241,6 +256,7 @@ pdo <- pdo[, .(pdo = mean(pdo), n = .N), by = wy][n == 12][, phase := ifelse(pdo
 climate_wy <- merge(oni, pdo[, .(wy, pdo, phase)], by = "wy", all = TRUE)
 # Rain-shadow area by ENSO phase (water years with both)
 iso_enso <- merge(iso_area, climate_wy, by = "wy")[, .(km2 = mean(km2), n = .N), by = enso]
+iso_enso_kw <- stats::kruskal.test(km2 ~ enso, data = merge(iso_area, climate_wy, by = "wy"))$p.value   # do the three phases differ?
 
 # Sensitivity: the same trend test for the areas above 1,000 and 3,000 mm
 iso_sens <- data.table::rbindlist(lapply(c(1000, 2000, 3000), function(thr) { a <- iso_area_at(thr)
@@ -267,8 +283,10 @@ hcdp_i <- hcdp_i[water_year %in% base_wy]
 # Summit rain (HCDP map) by El Niño / La Niña phase and by the PDO index
 summit_cl <- merge(hcdp_i[, .(wy = water_year, inch = annual_mm / 25.4)], climate_wy, by = "wy")
 summit_enso <- summit_cl[, .(inch = mean(inch), n = .N), by = enso]
-summit_enso_p <- c(en_ln = stats::wilcox.test(summit_cl[enso == "El Niño"]$inch, summit_cl[enso == "La Niña"]$inch)$p.value,
-                   neutral = stats::wilcox.test(summit_cl[enso == "Neutral"]$inch, summit_cl[enso != "Neutral"]$inch)$p.value)
+# Do the three phases differ (Kruskal-Wallis)? Then each pair (Wilcoxon rank-sum, Holm-corrected for three comparisons)
+summit_enso_kw <- stats::kruskal.test(inch ~ enso, data = summit_cl)$p.value
+enso_pw <- stats::pairwise.wilcox.test(summit_cl$inch, summit_cl$enso, p.adjust.method = "holm", exact = FALSE)$p.value
+summit_enso_p <- c(en_ln = enso_pw["La Niña", "El Niño"], neu_en = enso_pw["Neutral", "El Niño"], neu_ln = enso_pw["Neutral", "La Niña"])
 summit_pdo <- summit_cl[, .(inch = mean(inch), neutral = mean(enso == "Neutral"), n = .N), by = phase]
 summit_pdo_cor <- stats::cor.test(summit_cl$inch, summit_cl$pdo, method = "spearman", exact = FALSE)
 rs_lab <- gauge_use[["USC00511004"]]
@@ -281,9 +299,32 @@ trend_of <- function(d, site_lab) data.table::rbindlist(lapply(names(idx), funct
   data.table::data.table(site = site_lab, index = v, years = paste(min(d$water_year), max(d$water_year), sep = "-"), n = length(y),
                          sen = 10 * unname(trend::sens.slope(y)$estimates), p = trend::mk.test(y)$p.value, mean = mean(y))
 }))
-g_trend <- rbind(trend_of(rs, rs_lab), trend_of(gi[site == gauge_use[["USC00515000"]]], gauge_use[["USC00515000"]]),
+# HaleNet's Park HQ station (HN-151, University of Hawaiʻi; Longman et al. 2015b), a gauge near the catchment
+# with a nearly complete daily record since 1990, from the HCDP daily station files (Longman et al. 2019).
+# Read from the HCDP API when rerun_downloads is TRUE or the file is missing (432 monthly files).
+if (rerun_downloads || !file.exists(f_hcdp_st)) {
+  st_url <- "https://api.hcdp.ikewai.org/files/download/production/rainfall/new/day/statewide/partial/station_data"
+  st_keep <- c(338, 339.4, 339.5, 339.6, 324.6, 324.7, 333)            # Haleakalā stations kept for reference
+  st <- data.table::rbindlist(lapply(seq(as.Date("1990-01-01"), as.Date(paste0(demand_end, "-12-01")), by = "month"), function(m) {
+    x <- data.table::fread(sprintf("%s/%s/%s/rainfall_new_day_statewide_partial_station_data_%s.csv", st_url, format(m, "%Y"), format(m, "%m"), format(m, "%Y_%m")),
+                           colClasses = list(character = "SKN"))[as.numeric(SKN) %in% st_keep]
+    dc <- grep("^X[0-9]{4}", names(x), value = TRUE)
+    data.table::melt(x[, c("SKN", "Station.Name", "Network", dc), with = FALSE], id.vars = c("SKN", "Station.Name", "Network"),
+                     variable.name = "d", value.name = "mm", variable.factor = FALSE)[, `:=`(date = as.Date(sub("^X", "", d), "%Y.%m.%d"), d = NULL)] }))
+  data.table::fwrite(st, f_hcdp_st)
+}
+hn_lab <- "HaleNet Park HQ (HN-151)"
+hn <- data.table::fread(f_hcdp_st)[SKN == 339.4]
+hn_meta <- list(elev_ft = 2120 * 3.28084, first = min(hn[!is.na(mm)]$date), last = max(hn[!is.na(mm)]$date))
+hn_i <- data.table::as.data.table(calc_precip_indices(hn[, .(site = hn_lab, date = as.Date(date), prcp_mm = mm)],
+                                                      wet_day_mm = 1, heavy_day_mm = 25.4, min_complete = 0.9, scale_missing = TRUE))
+hn_ov <- merge(hn_i[, .(water_year, s = annual_mm)], hcdp_i[, .(water_year, h = annual_mm)], by = "water_year")
+hn_r <- stats::cor(hn_ov$s, hn_ov$h)                                    # HN-151 vs. the HCDP maps, yearly totals
+g_trend <- rbind(trend_of(rs, rs_lab), trend_of(hn_i, hn_lab), trend_of(gi[site == gauge_use[["USC00515000"]]], gauge_use[["USC00515000"]]),
                  trend_of(hcdp_i, "HCDP map, Summit District"))
 g_trend[, pct_dec := 100 * sen / mean]
+# The tests shown in Table 2 (rain-day counts are not taken from the HCDP maps) and how many are significant
+g_shown <- g_trend[!(site == "HCDP map, Summit District" & index %in% c("wet_days", "cdd_dry_season", "heavy_days"))]
 # Check: the Summit District gauge's rain-day trend using only years with at most 3 missing days
 rs_strict <- trend_of(rs[n_missing <= 3], rs_lab)[index == "wet_days"][, pct_dec := 100 * sen / mean]
 # ... and with missing days counted as dry (no scaling), for comparison
@@ -298,6 +339,12 @@ rs_m <- gauge_prcp[id == "USC00511004" & !is.na(prcp_mm)][, `:=`(wy = hi_water_y
 rs_split <- stats::median(rs$water_year)
 rs_mon <- rs_m[, .(mm = mean(prcp_mm) * days_in_month[month[1]]), by = .(half = ifelse(wy <= rs_split, "early", "late"), month)]
 rs_halves <- c(early = paste(min(rs$water_year), floor(rs_split), sep = "-"), late = paste(floor(rs_split) + 1, max(rs$water_year), sep = "-"))
+# Test of those differences: each water year's rain in a month (or in December-February), scaled up for missing days,
+# first half vs. second half (Wilcoxon rank-sum)
+rs_my <- rs_m[, .(mm = mean(prcp_mm) * days_in_month[month[1]]), by = .(wy, month)][, half := ifelse(wy <= rs_split, "early", "late")]
+rs_mon_p <- rs_my[, .(p = stats::wilcox.test(mm[half == "early"], mm[half == "late"], exact = FALSE)$p.value), by = month][order(month)]
+rs_djf <- rs_my[month %in% c(12, 1, 2), .(mm = sum(mm), n = .N), by = .(wy, half)][n == 3]
+rs_djf_p <- stats::wilcox.test(rs_djf[half == "early"]$mm, rs_djf[half == "late"]$mm, exact = FALSE)$p.value
 ```
 
 ```{r proc-hrcm, include = FALSE}
@@ -339,12 +386,12 @@ hr_daily[hr_miss, on = .(run, date), pr := i.pr_fill]
 # fdate(): "March 15, 1999"-style dates for the appendix text
 fdate <- function(d) paste0(month.name[as.integer(format(d, "%m"))], " ", as.integer(format(d, "%d")), ", ", format(d, "%Y"))
 hr_miss_txt <- hr_miss[, .(d = paste0(fdate(date), " (", n_valid, " of 24 hours)", collapse = " and ")), by = run][
-  , paste0(d, " in the ", c(present = "present-day run", cf1 = "Climate Future 1 run", cf2 = "Climate Future 2 run")[run], collapse = "; ")]
+  , paste0(d, " in the ", c(present = "present-day simulation", cf1 = "Climate Future 1 run", cf2 = "Climate Future 2 run")[run], collapse = "; ")]
 hr_daily[, month := as.integer(format(date, "%m"))]
 hr_daily[, `:=`(wy = hi_water_year(as.integer(format(date, "%Y")), month), wet = month %in% wet_months)]
 
 # ---- Correct the model's rain amounts: one factor per season (wet Nov-Apr, dry May-Oct), set so
-# the present-day run's mean rain equals observed rain at the same place over the same water
+# the present-day simulation's mean rain equals observed rain at the same place over the same water
 # years; the same factors apply to both futures. The model's own sequence of rain and dry days,
 # and its changes in them, are kept.
 stopifnot(!anyNA(obs[wy %in% hr_wys]$pr))                              # no missing days in 1991-2009
@@ -370,21 +417,23 @@ hr_hmax <- hr_hourly[!is.na(rain_mm)][, month := as.integer(format(time_utc - 10
   wy %in% hr_wys, .(hmax = max(rain_mm)), by = .(run, wy)]
 hr_wy <- merge(hr_daily[, wy_stats(.SD), by = run], hr_hmax, by = c("run", "wy"))
 hr_meas <- c(ann = "Annual rain", wet_mm = "Wet-season rain (Nov-Apr)", dry_mm = "Dry-season rain (May-Oct)",
-             dry_days = "Dry days (< 0.04 in)", cdd = "Longest dry spell", cdd_dry = "Longest dry-season dry spell",
+             cdd = "Longest dry spell", cdd_dry = "Longest dry-season dry spell",
              rain_days = "Rain days (≥ 0.04 in)", sdii = "Rain per rain day", heavy = "Heavy-rain days (≥ 1 in)",
              wet_spell = "Average wet spell", cwd = "Longest wet spell", rx1 = "Wettest day", rx3 = "Wettest 3 days",
              hmax = "Largest hourly rain")
 # Dry spells long enough to matter for wildfire: grasses become flammable after 14 days without rain
-# and can carry large fires after 30 (NPS, 2024); counted within each Hawaiʻi water year
+# and can carry large fires after 30 (NPS, 2024a); counted within each Hawaiʻi water year
 fire_dry <- hr_daily[wy %in% hr_wys][order(run, date)][, { r <- rle(pr < 1); L <- r$lengths[r$values]
   .(n14 = sum(L >= 14), any30 = any(L >= 30)) }, by = .(run, wy)][, .(n14 = mean(n14), p30 = 100 * mean(any30)), by = run]
-# Change in each future vs. the present-day run (corrected rain); paired t-test across the same weather years
+# Change in each future vs. the present-day simulation (corrected rain); paired t-test across the same weather years
 hr_chg <- data.table::rbindlist(lapply(c("cf1", "cf2"), function(f) data.table::rbindlist(lapply(names(hr_meas), function(m) {
   a <- hr_wy[run == "present"][order(wy)][[m]]; b <- hr_wy[run == f][order(wy)][[m]]
   data.table::data.table(cf = f, m = m, present = mean(a), future = mean(b), pct = 100 * (mean(b) / mean(a) - 1),
-                         p = stats::t.test(b, a, paired = TRUE)$p.value)
+                         p = stats::t.test(b, a, paired = TRUE)$p.value,
+                         p_w = suppressWarnings(stats::wilcox.test(b, a, paired = TRUE, exact = FALSE)$p.value))   # rank-based check
 }))))
-# How the present-day run compares with observed rain at the same place, 1991-2009, before
+hr_chg_agree <- hr_chg[, sum((p < 0.05) == (p_w < 0.05))]               # comparisons where the two tests agree
+# How the present-day simulation compares with observed rain at the same place, 1991-2009, before
 # (ratio_raw) and after (ratio) the correction
 # Average of each yearly measure over the years, as a long table (one row per measure)
 avg <- function(d, lab) data.table::melt(wy_stats(d)[, lapply(.SD, mean), .SDcols = setdiff(names(hr_meas), "hmax")],
@@ -392,7 +441,7 @@ avg <- function(d, lab) data.table::melt(wy_stats(d)[, lapply(.SD, mean), .SDcol
 hr_bias <- Reduce(function(a, b) merge(a, b, by = "m"),
                   list(avg(obs_hr, "obs"), avg(hr_daily[run == "present", .(date, pr = pr_raw, wy, wet)], "raw"), avg(hr_daily[run == "present"], "cor")))
 hr_bias[, `:=`(m = as.character(m), ratio_raw = raw / obs, ratio = cor / obs)]
-# How closely the present-day run's weather follows the real weather: day by day, water year by
+# How closely the present-day simulation's weather follows the real weather: day by day, water year by
 # water year, and the driest three water years in a row (mm)
 hr_vs_obs <- merge(obs_hr[, .(date, wy, obs = pr)], hr_daily[run == "present", .(date, model = pr)], by = "date")
 hr_skill <- hr_vs_obs[, .(obs = sum(obs), model = sum(model)), by = wy][order(wy)][
@@ -405,7 +454,7 @@ mon_fac <- merge(hr_mon[run %in% c("cf1", "cf2")], hr_mon[run == "present", .(mo
 
 ```{r proc-futures, include = FALSE}
 # ---- Rain for the tank model: the corrected runs themselves, day by day --------------------
-cf_lab <- c(present = paste0("Present-day run (", min(hr_wys), "-", max(hr_wys), ")"),
+cf_lab <- c(present = paste0("Present-day simulation (", min(hr_wys), "-", max(hr_wys), ")"),
             cf1 = "Climate Future 1 (RCP 4.5)", cf2 = "Climate Future 2 (RCP 8.5)")
 cf_cols <- c(present = "#7f7f7f", cf1 = "#9A9EE5", cf2 = "#E10720")    # colours of the NPS climate-futures scripts (NPS_HI_Climate_Data/)
 # Daily rain matrix for the tank model: one column per run, one row per day
@@ -424,7 +473,6 @@ P_chk <- cbind(observed = obs_hr$pr, P_mon)
 # getUnitVisitation() in proc-download
 vis <- data.table::as.data.table(arrow::read_parquet(f_visits))
 vis_y <- vis[, .(visitors = sum(RecreationVisitors), tent = sum(TentCampers), months = .N), by = Year][months == 12][order(Year)]
-vis_trend <- list(sen = 10 * unname(trend::sens.slope(vis_y$visitors)$estimates), p = trend::mk.test(vis_y$visitors)$p.value)
 vis_recent <- vis_y[Year >= max(Year) - 3]
 ut21_gpd <- 2000 / 7                                                  # weekly 2,000-gal haul (WSD)
 
@@ -459,7 +507,7 @@ res_mon <- res[res_fy[, .(fac, fy)], on = .(fac, fy), nomatch = 0][, .(n = .N), 
 #     (1959 studies) and about 50 in another study (Macomber, 2020); 100 in the 1960 NPS design study
 #   visitors stopping at headquarters: low = the summit visitor center's measured use per visitor
 #     (2,000 gal a week; sinks only, its toilets use non-potable water); high = 5 gal (1960 design);
-#     the central rate is set in proc-tank from the tanks' observed overflows
+#     the central rate is set in proc-tank from the tanks' reported overflows, run on observed rain
 #   Hosmer Grove campers: 10 gal a night (1960 design); the haul to the summit scales with visits
 dem_yrs <- 2022:2025                                                   # recent years, after the COVID closures
 vm <- vis[Year %in% dem_yrs, .(rec = mean(RecreationVisitors)), by = Month][order(Month)]
@@ -481,19 +529,22 @@ dem_parts <- function(res_r, vis_r, vis_scale = 1, camp_scale = 1) {
 }
 # Visitation trajectories: a straight line from today's visits (the dem_yrs mean, placed at the last
 # complete year) to a level from HALE's own record, reached in 2080 and held flat through 2099:
-# low = today's visits held flat, mid = the 2010-2016 level before sunrise reservations, high = the record year
-vis_K <- c(low = vis_now, mid = mean(vis_y[Year %in% 2010:2016]$visitors), high = max(vis_y$visitors))
+# low = today's visits held flat, mid = the 1990-2009 average (the years the climate model replays), high = the record year
+vis_K <- c(low = vis_now, mid = mean(vis_y[Year %in% 1990:2009]$visitors), high = max(vis_y$visitors))
 y0 <- max(vis_y$Year)
 vis_reach <- 2080
 vis_traj <- data.table::rbindlist(lapply(names(vis_K), function(k) data.table::data.table(level = k, year = y0:2099,
   visitors = vis_now + (vis_K[[k]] - vis_now) * pmin(1, (y0:2099 - y0) / (vis_reach - y0)))))
 vis_fut <- vis_traj[year %in% 2080:2099, .(visitors = mean(visitors)), by = level][, ratio := visitors / vis_now]
 camp_cap_ratio <- hosmer_cap$people * 365.25 / sum(pn_mon$pn)          # campers can grow only to every space, every night
-# Climate term (as in CEBR's visitation model), kept only if significant: monthly visits against monthly
-# rain at the catchment, with month and year effects (2020-2021 left out)
+# Climate terms (as in CEBR's visitation model), kept only if significant: monthly visits against monthly
+# rain and mean temperature at the catchment, together, with month and year effects (2020-2021 left out)
 vis_rain <- merge(vis[, .(Year, Month, rec = RecreationVisitors)], obs[, .(rain_mm = sum(pr, na.rm = TRUE)), by = .(Year = year, Month = month)],
                   by = c("Year", "Month"))[rec > 0 & !(Year %in% 2020:2021)]
-vis_rain_p <- summary(stats::lm(log(rec) ~ factor(Month) + factor(Year) + log1p(rain_mm), data = vis_rain))$coefficients["log1p(rain_mm)", 4]
+vis_rain <- merge(vis_rain, tm[, .(Year = year, Month = month, tmean_c)], by = c("Year", "Month"))
+vis_clim <- summary(stats::lm(log(rec) ~ factor(Month) + factor(Year) + log1p(rain_mm) + tmean_c, data = vis_rain))$coefficients
+vis_rain_p <- vis_clim["log1p(rain_mm)", 4]
+vis_temp_p <- vis_clim["tmean_c", 4]
 ```
 
 ```{r proc-tank, include = FALSE}
@@ -506,6 +557,9 @@ tank_gal <- summit_storage - fire_gal
 tank_treated <- treated_gal - fire_gal
 # hi_dependable_yield(): the largest constant demand, in 50-gal steps, that the catchment and storage
 # meet on every day of each series (the corrected runs, and observed rain on the same days)
+# Dependable yield of the park's proposed 15% larger catchment (NPS, 2024a), fire reserve held back
+y155 <- hi_dependable_yield(P, 1.15 * acres * m2_per_acre, tank_gal, eff = C_eff, max_gpd = filter_gpd,
+                            treated_gal = tank_treated, filter_gpd = filter_gpd)
 yield <- hi_dependable_yield(cbind(P, observed = P_chk[, "observed"]), acres * m2_per_acre, tank_gal, eff = C_eff,
                              max_gpd = filter_gpd, treated_gal = tank_treated, filter_gpd = filter_gpd)
 # Daily demand for every modelled day, from the monthly use by user (proc-demand)
@@ -513,12 +567,17 @@ day_month <- as.integer(format(hr_days, "%m"))
 dem_series <- function(parts) parts$total[day_month]
 run_tank <- function(p, parts) hi_tank_trace(p, acres * m2_per_acre, tank_gal, dem_series(parts), eff = C_eff,
                                              treated_gal = tank_treated, filter_gpd = filter_gpd)
-# Central rate for visitors stopping at headquarters: the one at which the present-day run's tanks
-# overflow as often as the park reports, two to three times a year (NPS, 2024); residents at the mid rate
+# Central rate for visitors stopping at headquarters: the one at which the tanks, run on observed rain at
+# the catchment (HCDP, water years 1991-2009), overflow as often as the park reports, two to three times a
+# year (NPS, 2024a); residents at the mid rate. Observed rain, not the present-day simulation, because the run has
+# too few rain days and too much rain on each, which changes how often the tanks fill.
 spill_obs <- c(2, 3)
 vis_grid <- seq(round(vis_rate_bounds[["low"]], 2), vis_rate_bounds[["high"]], by = 0.01)
-vis_spill <- vapply(vis_grid, function(v) hi_spill_events(run_tank(P[, "present"], dem_parts(res_rate[["mid"]], v))$spill), 0)
+vis_spill <- vapply(vis_grid, function(v) hi_spill_events(run_tank(P_chk[, "observed"], dem_parts(res_rate[["mid"]], v))$spill), 0)
 vis_rate_mid <- vis_grid[which.min(abs(vis_spill - mean(spill_obs)))]
+# For comparison (appendix): the rate calibrated on the present-day simulation instead
+vis_spill_model <- vapply(vis_grid, function(v) hi_spill_events(run_tank(P[, "present"], dem_parts(res_rate[["mid"]], v))$spill), 0)
+vis_rate_mid_model <- vis_grid[which.min(abs(vis_spill_model - mean(spill_obs)))]
 # Use today (2022-2025 visits) at the low, central and high rates, and late in the century (2080-2099)
 # for each visitation trajectory at the central rates; campers capped at Hosmer Grove's capacity
 dem_now <- list(low = dem_parts(res_rate[["low"]], vis_rate_bounds[["low"]]), mid = dem_parts(res_rate[["mid"]], vis_rate_mid),
@@ -537,6 +596,7 @@ edb[, `:=`(date = as.Date(as.numeric(`Service To Date`), origin = "1899-12-30"),
 edb[, fy := as.integer(format(date, "%Y")) + (as.integer(format(date, "%m")) >= 10L)]
 edb_sys <- edb[cost == 0, .(gal = sum(gal), to = max(date)), by = fy]
 edb_sys[, gpd := gal / as.numeric(as.Date(paste0(fy, "-10-01")) - as.Date(paste0(fy - 1, "-10-01")))]   # over the full fiscal year
+edb_sys[, gpd_to := gal / as.numeric(to - as.Date(paste0(fy - 1, "-10-01")) + 1)]                          # if it covers only October to its date
 # The model's central use in the same fiscal years, with that year's monthly visits (campers at the average)
 edb_sys[, model_gpd := sapply(fy, function(f) {
   v <- vis[(Year == f - 1 & Month >= 10) | (Year == f & Month <= 9)][order(Month)]
@@ -544,6 +604,8 @@ edb_sys[, model_gpd := sapply(fy, function(f) {
 edb_buy <- edb[cost > 0 & gal > 0, .(date, fy, gal, cost, per_kgal = 1000 * cost / gal)]
 edb_diff <- 100 * (edb_sys$gpd / edb_sys$model_gpd - 1)               # database vs. model, % (by fiscal year)
 if (is.na(dem_gpd)) dem_gpd <- round(dem_avg(dem_now$mid), -1)
+dem_gpd_model <- round(dem_avg(dem_parts(res_rate[["mid"]], vis_rate_mid_model)), -1)   # use if calibrated on the present-day simulation
+spills_obs_yr <- hi_spill_events(run_tank(P_chk[, "observed"], dem_now$mid)$spill)     # overflows a year with observed rain
 gpd_grid <- sort(unique(c(1000, 2000, 3000, 4000, 5000, 6000, 7500, 10000, dem_gpd)))
 area_grid <- c(seq(0.01, 5, by = 0.01), seq(5.1, 20, by = 0.1), seq(20.25, 80, by = 0.25))   # acres
 # hi_catchment_needed(): runs the daily tank model (hi_tank_yas(): each day supply the smaller of
@@ -573,6 +635,21 @@ short_rng <- data.table::rbindlist(lapply(c("low", "high"), function(l) data.tab
 short_fut <- data.table::rbindlist(lapply(names(dem_fut), function(k) data.table::rbindlist(lapply(c("cf1", "cf2"), function(s) {
   tr <- data.table::data.table(wy = trace[CF == s]$wy, run_tank(P[, s], dem_fut[[k]]))
   data.table::data.table(level = k, CF = s, short_days = sum(tr$short), years_short = data.table::uniqueN(tr$wy[tr$short])) }))))
+# The fire reserve used for supply instead of held back: the full storage serves demand. Each day is then
+# either met (with storage left above the reserve, or only by drawing below it: "fire water in use") or
+# not met (tanks dry). Compared with the report's runs, which hold the reserve back.
+pool_trace <- function(p, parts) hi_tank_trace(p, acres * m2_per_acre, summit_storage, dem_series(parts), eff = C_eff,
+                                               treated_gal = treated_gal, filter_gpd = filter_gpd)
+fire_pool <- data.table::rbindlist(lapply(c("mid_today", "mid", "high"), function(k) data.table::rbindlist(lapply(colnames(P), function(s) {
+  if (k != "mid_today" && s == "present") return(NULL)
+  parts <- if (k == "mid_today") dem_now$mid else dem_fut[[k]]
+  held <- run_tank(P[, s], parts); pool <- pool_trace(P[, s], parts)
+  data.table::data.table(level = k, CF = s, gpd = round(dem_avg(parts), -1), held_short = sum(held$short),
+                         fire_in_use = sum(!pool$short & pool$storage < fire_gal), pool_dry = sum(pool$short)) }))))
+fire_pool[, no_reserve := fire_in_use + pool_dry]
+yield_pool <- hi_dependable_yield(P, acres * m2_per_acre, summit_storage, eff = C_eff, max_gpd = filter_gpd,
+                                  treated_gal = treated_gal, filter_gpd = filter_gpd)
+stopifnot(all(fire_pool$pool_dry <= fire_pool$held_short), all(yield_pool >= yield[names(yield_pool)]))
 # Check (appendix): the same steps with other model cells around the catchment: the nearest cell
 # alone, the 3 x 3 block around it, and the three other 2 x 2 blocks that contain it. Each set gets
 # its own seasonal correction and its own present-day dependable yield as demand.
@@ -607,6 +684,33 @@ hr_cell_sens <- data.table::rbindlist(lapply(names(hr_cell_sets), function(s) {
 }))
 stopifnot(nrow(hr_cell_sens) == 10, all(hr_cell_sens$yield_pct < 0), all(hr_cell_sens$ann < 0))
 # The same count for the cells used, with demand at their own present-day yield, for a like-for-like comparison
+# Check (appendix): two corrections that reshape the whole distribution of daily rain, by season, against the
+# report's linear scaling (LS). QDM, quantile delta mapping (Cannon et al. 2015): the present-day simulation is mapped
+# onto the observed distribution, and each future keeps its own relative change at every quantile. LOCI, local
+# intensity scaling (Schmidli et al. 2006): a model wet-day threshold that matches the observed share of rain
+# days (>= 1 mm), then intensities scaled to the observed mean.
+bc_raw <- sapply(names(cf_lab), function(r) hr_daily[run == r]$pr_raw); bc_m <- hr_daily[run == "present"]$month
+bc_qdm <- function(x_mp, x_m, o) { tau <- pmin(pmax(stats::ecdf(x_m)(x_m), 1e-6), 1 - 1e-6); base <- stats::quantile(x_mp, tau, type = 8, names = FALSE)
+  pmax(0, stats::quantile(o, tau, type = 8, names = FALSE) * ifelse(base > 0, x_m / base, 1)) }
+bc_loci <- function(x_mp, x_m, o, th = 1) { t <- stats::quantile(x_mp, 1 - mean(o >= th), names = FALSE)
+  s <- (mean(o[o >= th]) - th) / (mean(x_mp[x_mp >= t]) - t); ifelse(x_m >= t, th + s * (x_m - t), 0) }
+bc_apply <- function(fun) { out <- bc_raw * NA
+  for (w in c(TRUE, FALSE)) { i <- (bc_m %in% wet_months) == w; io <- (obs_hr$month %in% wet_months) == w
+    for (r in colnames(bc_raw)) out[i, r] <- fun(bc_raw[i, "present"], bc_raw[i, r], obs_hr$pr[io]) }
+  out }
+bc_stats <- function(p) wy_stats(data.table::data.table(date = hr_days, pr = p, month = as.integer(format(hr_days, "%m")))[
+  , `:=`(wy = hi_water_year(as.integer(format(date, "%Y")), month), wet = month %in% wet_months)])[, .(rain_days = mean(rain_days), sdii = mean(sdii), ann = sum(ann))]
+bc_dry3 <- function(p) { d <- data.table::data.table(pr = p, wy = hi_water_year(as.integer(format(hr_days, "%Y")), as.integer(format(hr_days, "%m"))))[, .(s = sum(pr)), by = wy]
+  min(data.table::frollsum(d$s, 3), na.rm = TRUE) / 25.4 }
+bc_ob <- bc_stats(obs_hr$pr)
+bc <- data.table::rbindlist(lapply(list(LS = P, QDM = bc_apply(bc_qdm), LOCI = bc_apply(bc_loci)), function(PP) {
+  y <- hi_dependable_yield(PP, acres * m2_per_acre, tank_gal, eff = C_eff, max_gpd = filter_gpd, treated_gal = tank_treated, filter_gpd = filter_gpd)
+  pr <- bc_stats(PP[, "present"])
+  data.table::data.table(rain_days = pr$rain_days / bc_ob$rain_days, sdii = pr$sdii / bc_ob$sdii, ann = pr$ann / bc_ob$ann, dry3 = bc_dry3(PP[, "present"]),
+                         y0 = y[["present"]], y1 = y[["cf1"]], y2 = y[["cf2"]],
+                         s0 = sum(run_tank(PP[, "present"], dem_now$mid)$short), s1 = sum(run_tank(PP[, "cf1"], dem_now$mid)$short), s2 = sum(run_tank(PP[, "cf2"], dem_now$mid)$short)) }), idcol = "method")
+bc[, `:=`(p1 = 100 * (y1 / y0 - 1), p2 = 100 * (y2 / y0 - 1))]
+bc_obs <- list(dry3 = bc_dry3(obs_hr$pr), s0 = sum(run_tank(P_chk[, "observed"], dem_now$mid)$short))
 hr_cell_main_short <- sapply(c(cf1 = "cf1", cf2 = "cf2"), function(f) sum(hi_shortfall_days(P[, f], acres * m2_per_acre, tank_gal, yield[["present"]],
                                                                                           eff = C_eff, treated_gal = tank_treated, filter_gpd = filter_gpd)))
 ```
@@ -633,6 +737,15 @@ pa_has <- function(pattern) any(grepl(pattern, pa$Description, ignore.case = TRU
 pa_last_seen <- max(park_alerts$date)
 # Observed extreme rain at the Summit District (HCDP rain maps)
 obs_top <- obs[!is.na(pr)][order(-pr)][1:5, .(date, pr_in = pr / 25.4)]
+# How unusual 2026 was: rain by calendar year (complete years from 1990, and 2026 so far) and days
+# with at least 5 inches
+obs_cy <- obs[!is.na(pr), .(mm = sum(pr), n = .N, n5 = sum(pr >= 5 * 25.4)), by = .(y = as.integer(format(date, "%Y")))]
+obs_cum <- obs[!is.na(pr)][order(date)][, .(date, doy = as.integer(format(date, "%j")), cum_in = cumsum(pr) / 25.4), by = .(y = as.integer(format(date, "%Y")))]
+r26 <- with(obs_cy, list(y0 = min(y), y1 = max(y), ytd_in = mm[y == max(y)] / 25.4,
+                         prev_max_in = max(mm[y < max(y) & n >= 365]) / 25.4, prev_max_year = y[y < max(y) & n >= 365][which.max(mm[y < max(y) & n >= 365])],
+                         n5 = n5[y == max(y)], n5_prev_max = max(n5[y < max(y)])))
+# Wettest day at the catchment in each Hawaiʻi water year (the last one may be incomplete)
+wd <- obs[!is.na(pr), .(rx1_in = max(pr) / 25.4), by = wy][order(wy)][wy >= min(base_wy)]
 # Future: hourly 10-m wind at the Summit District's model cells (hr_cells) in each run (m/s -> mph). The futures
 # replay the same weather, so this shows how the same storms' winds change, not how often
 # storms come. Hourly means, not gusts.
@@ -683,6 +796,9 @@ use_m <- to_m(c(hq_vc$FacilityLongitude, hosmer_ll[["lon"]], vc$FacilityLongitud
               c("Park Headquarters\nVisitor Center", "Hosmer Grove\nCampground", "Haleakalā Visitor Center\n(water hauled weekly)"))
 vc_m <- use_m[3, ]
 gauge_m <- to_m(gauge_meta$longitude, gauge_meta$latitude, gauge_use[gauge_meta$id])
+# HaleNet Park HQ station (HN-151): 20.763 N, 156.251 W (Longman et al. 2015b, Table 2)
+hn_m <- to_m(-156.251, 20.763, hn_lab)
+gauge_m <- rbind(gauge_m, hn_m)
 xy <- function(g) sf::st_coordinates(g)[1, ]                           # x, y of a point
 park_m <- sf::st_transform(park_boundary, 3857)
 rain_fill <- scale_fill_gradientn("Mean annual rain,\n1991-2025 (in)", colours = c("#F3E3C3", "#C9D8A8", "#7DB8A6", "#3C8DA3", "#23557E", "#1B2F59"),
@@ -694,51 +810,66 @@ xl_a <- c(min(range(rain_df$x)[1], gx[1]) - 1500, range(rain_df$x)[2] + 1200); y
 tiles_a <- tiles_for(xl_a, yl_a, "light", 12, "park_light_wide2")
 # Labels placed by hand (offsets in metres from each point), joined to their points by thin leader lines
 lab_pts <- data.table::data.table(
-  lab = c("Summit District rain catchment\nand raw-water tanks", "Hosmer Grove\nCampground",
-          "Park Headquarters Visitor Center\nand Summit District gauge", "Haleakalā Visitor Center\n(water hauled weekly)", "Kula gauge"),
-  x = c(xy(cat_m)[1], xy(use_m[2, ])[1], xy(use_m[1, ])[1], xy(vc_m)[1], gx[1]),
-  y = c(xy(cat_m)[2], xy(use_m[2, ])[2], xy(use_m[1, ])[2], xy(vc_m)[2], gx[2]),
-  dx = c(-4600, 5200, -4400, -5200, 0), dy = c(2700, 2300, -3300, -3000, 2400))
+  lab = c("Summit District\nrain catchment and\nraw-water tanks", "Hosmer Grove\nCampground",
+          "Park Headquarters\nVisitor Center and\nSummit District gauge", "Haleakalā Visitor\nCenter (water\nhauled weekly)", "Kula gauge",
+          "HaleNet gauge\n(HN-151)"),
+  x = c(xy(cat_m)[1], xy(use_m[2, ])[1], xy(use_m[1, ])[1], xy(vc_m)[1], gx[1], xy(hn_m)[1]),
+  y = c(xy(cat_m)[2], xy(use_m[2, ])[2], xy(use_m[1, ])[2], xy(vc_m)[2], gx[2], xy(hn_m)[2]),
+  dx = c(6900, 1800, -5800, -5450, 1200, -3700), dy = c(1450, 3100, -2700, -1650, 2400, 3950))
 lab_pts[, `:=`(lx = x + dx, ly = y + dy)]
 p_map_a <- ggplot() + geom_nps_basemap(tiles_a) +
   geom_raster(data = rain_df, aes(x, y, fill = pr_mm / 25.4), alpha = 0.7) + rain_fill +
   geom_sf(data = iso_all, color = "grey20", linewidth = 0.25, alpha = 0.8) +
-  geom_sf_text(data = sf::st_point_on_surface(iso_all), aes(label = paste0(inch, " in")), size = 2.2, color = "grey10") +
+  geom_sf_text(data = sf::st_point_on_surface(iso_all), aes(label = paste0(inch, " in")), size = 3.2, color = "grey10") +
   geom_sf(data = park_m, fill = NA, color = "#3b2a1a", linewidth = 0.7) +
   geom_segment(data = lab_pts, aes(x = x, y = y, xend = lx, yend = ly), linewidth = 0.25, color = "grey25") +
   geom_sf(data = gauge_m, aes(shape = "Rain gauge"), size = 4, fill = "#1FB5C2", stroke = 0.8) +
   geom_sf(data = cat_m, aes(shape = "Rain catchment and tanks"), size = 5.5, fill = "#B03A2E", stroke = 1) +
   geom_sf(data = use_m, aes(shape = "Uses the system's water"), size = 3.2, fill = "#F2A900", stroke = 0.8) +
   scale_shape_manual(NULL, values = c("Rain catchment and tanks" = 21, "Uses the system's water" = 22, "Rain gauge" = 24),
-                     guide = guide_legend(override.aes = list(fill = c("#B03A2E", "#1FB5C2", "#F2A900"), size = c(4, 3.4, 3.2)))) +
-  geom_label(data = lab_pts, aes(lx, ly, label = lab), size = 2.3, lineheight = 0.95, label.size = 0.15,
+                     guide = guide_legend(order = 1, override.aes = list(fill = c("#B03A2E", "#1FB5C2", "#F2A900"), size = c(6, 5, 4.8)))) +
+  guides(fill = guide_colorbar(order = 2, direction = "horizontal", title.position = "top", barwidth = grid::unit(11, "lines"), barheight = grid::unit(0.9, "lines"))) +
+  geom_label(data = lab_pts, aes(lx, ly, label = lab), size = 4.4, lineheight = 0.95, label.size = 0.15,
              label.padding = grid::unit(0.15, "lines"), fill = scales::alpha("white", 0.92)) +
   coord_sf(crs = 3857, expand = FALSE, xlim = xl_a, ylim = yl_a) +
   labs(x = NULL, y = NULL) +
-  theme_void(base_size = 8) + theme(legend.position = "left", legend.box = "vertical")
+  theme_void(base_size = 15) + theme(legend.position = "inside", legend.position.inside = c(0.005, 0.01), legend.justification = c(0, 0), legend.box = "vertical",
+        legend.box.just = "left", legend.key.size = grid::unit(1.3, "lines"),
+        legend.background = element_rect(fill = scales::alpha("white", 0.85), color = NA), legend.margin = margin(4, 6, 4, 4))
+# Scale bar in miles on the main map
+lat0 <- sf::st_coordinates(sf::st_transform(sf::st_sfc(sf::st_point(c(mean(xl_a), mean(yl_a))), crs = 3857), 4326))[2]
+mile_m <- 1609.344 / cos(lat0 * pi / 180)
+sb_x1 <- xl_a[2] - 0.04 * diff(xl_a); sb_x0 <- sb_x1 - 4 * mile_m; sb_y0 <- yl_a[1] + 0.05 * diff(yl_a); sb_h <- 0.012 * diff(yl_a)
+p_map_a <- p_map_a +
+  annotate("rect", xmin = sb_x0 - 0.15 * mile_m, xmax = sb_x1 + 0.55 * mile_m, ymin = sb_y0 - 2.2 * sb_h, ymax = sb_y0 + 5.2 * sb_h, fill = scales::alpha("white", 0.85), color = NA) +
+  annotate("rect", xmin = sb_x0 + (0:3) * mile_m, xmax = sb_x0 + (1:4) * mile_m, ymin = sb_y0, ymax = sb_y0 + sb_h, fill = rep(c("black", "white"), 2), color = "black", linewidth = 0.25) +
+  annotate("text", x = sb_x0 + c(0, 2, 4) * mile_m, y = sb_y0 + 3.4 * sb_h, label = c("0", "2", "4 miles"), size = 4.4)
 # Inset: Maui, with the park highlighted
 maui <- sf::st_as_sf(sf::st_as_sfc(sf::st_bbox(c(xmin = -156.72, xmax = -155.95, ymin = 20.55, ymax = 21.05), crs = 4326)))
 mb <- as.list(unclass(sf::st_bbox(sf::st_transform(maui, 3857))))   # plain numbers (named bbox values break tiles_for())
 tiles_maui <- tiles_for(c(mb$xmin, mb$xmax), c(mb$ymin, mb$ymax), "light", 9, "maui_light")
 p_maui <- ggplot() + geom_nps_basemap(tiles_maui) +
   geom_sf(data = park_m, fill = "#B03A2E", color = "#B03A2E", alpha = 0.6, linewidth = 0.3) +
-  annotate("text", x = mean(c(mb$xmin, mb$xmax)) - 15000, y = mb$ymax - 9000, label = "Maui", size = 3, fontface = "bold") +
+  annotate("text", x = mean(c(mb$xmin, mb$xmax)) - 15000, y = mb$ymax - 9000, label = "Maui", size = 4.5, fontface = "bold") +
   coord_sf(crs = 3857, expand = FALSE, xlim = c(mb$xmin, mb$xmax), ylim = c(mb$ymin, mb$ymax)) +
   theme_void() + theme(panel.border = element_rect(color = "grey30", fill = NA, linewidth = 0.5))
-figs$map <- list(p = p_map_a + patchwork::inset_element(p_maui, left = 0, bottom = 0, right = 0.3, top = 0.36, align_to = "panel") +
-                   patchwork::plot_annotation(caption = paste0("Basemap: NPS Park Tiles. Catchment: the rainshed roof listed in FMSS, located on Esri World Imagery; other locations from recreation.gov, OpenStreetMap and NOAA GHCN-Daily.\n",
-                                                               "Isohyets: HCDP rain maps, mean annual rain, Hawaiʻi water years 1991-2025. Housing, maintenance areas and the entrance station also use the system's water but are not mapped."),
-                                              theme = theme(plot.caption = element_text(size = 7, hjust = 0))),
-                 w = 9, h = 5.6)
-save_fig(figs$map$p, "Summit_map", 9, 5.6)
+figs$map <- list(p = p_map_a + patchwork::inset_element(p_maui, left = 0.75, bottom = 0.64, right = 1, top = 1, align_to = "panel") +
+                   patchwork::plot_annotation(caption = paste0("Basemap: NPS Park Tiles. Catchment: the rainshed roof listed in FMSS, located on Esri World Imagery.\n",
+                                                               "Other locations from recreation.gov, OpenStreetMap, NOAA GHCN-Daily and, for the HaleNet gauge, Longman et al. (2015b).\n",
+                                                               "Isohyets: HCDP rain maps, mean annual rain, Hawaiʻi water years 1991-2025.\n",
+                                                               "Housing, maintenance areas and the entrance station also use the system's water but are not mapped."),
+                                              theme = theme(plot.caption = element_text(size = 9, hjust = 0))),
+                 w = 9, h = 7.1)
+save_fig(figs$map$p, "Summit_map", 9, 7.1)
 
 # ---- Figure: rain is already changing at the Summit District -----------------------------------
 # (a) amount: gauge and HCDP map; (b) timing: monthly rain, first vs. second half of the
 # gauge record; (c) rain days and (d) dry spells: gauge only (event counts from interpolated
 # daily maps are not comparable with a gauge)
-src_lab <- c(Gauge = rs_lab, `HCDP map` = "HCDP rain maps, Summit District")
-src_col <- c(Gauge = "#1B2F59", `HCDP map` = "#E1A33B")
-ann_d <- rbind(rs[, .(src = "Gauge", water_year, v = annual_mm / 25.4)], hcdp_i[, .(src = "HCDP map", water_year, v = annual_mm / 25.4)])
+src_lab <- c(Gauge = rs_lab, HaleNet = hn_lab, `HCDP map` = "HCDP rain maps, Summit District")
+src_col <- c(Gauge = "#1B2F59", HaleNet = "#3C8DA3", `HCDP map` = "#E1A33B")
+ann_d <- rbind(rs[, .(src = "Gauge", water_year, v = annual_mm / 25.4)], hn_i[, .(src = "HaleNet", water_year, v = annual_mm / 25.4)],
+               hcdp_i[, .(src = "HCDP map", water_year, v = annual_mm / 25.4)])
 ann_d[, roll := data.table::frollmean(v, 10, align = "center"), by = src]
 # One trend panel: yearly points joined by a light grey line, plus the 10-year running mean
 tr_panel <- function(d, ylab, title) ggplot(d, aes(water_year, v, color = src)) +
@@ -747,8 +878,8 @@ tr_panel <- function(d, ylab, title) ggplot(d, aes(water_year, v, color = src)) 
   scale_color_manual(NULL, values = src_col, labels = src_lab) +
   labs(x = "Hawaiʻi water year", y = ylab, title = title) + theme_cf
 p_t_a <- tr_panel(ann_d, "Rain (in)", "(a) How much: annual rain")
-ev <- data.table::melt(rs[, .(src = "Gauge", water_year, wet_days, cdd_dry_season)], id.vars = c("src", "water_year"))[
-  , roll := data.table::frollmean(value, 10, align = "center"), by = variable]
+ev <- data.table::melt(rbind(rs[, .(src = "Gauge", water_year, wet_days, cdd_dry_season)], hn_i[, .(src = "HaleNet", water_year, wet_days, cdd_dry_season)]), id.vars = c("src", "water_year"))[
+  , roll := data.table::frollmean(value, 10, align = "center"), by = .(src, variable)]
 p_t_c <- tr_panel(ev[variable == "wet_days", .(src, water_year, v = value, roll)], "Days per year", "(c) Rain days (≥ 0.04 in)")
 p_t_d <- tr_panel(ev[variable == "cdd_dry_season", .(src, water_year, v = value, roll)], "Days", "(d) Longest dry-season dry spell")
 # hi_wy_month() / hi_scale_x_wy_month(): order months Nov ... Oct (the Hawaiʻi water year) on the x axis
@@ -762,7 +893,7 @@ inside <- theme(legend.position = "inside", legend.position.inside = c(0.98, 0.9
                 legend.title = element_text(size = 7), legend.text = element_text(size = 7))
 figs$trend <- list(p = patchwork::wrap_plots(p_t_a + theme(legend.position = "bottom", legend.direction = "vertical"), p_t_b + inside,
                                              p_t_c + theme(legend.position = "none"), p_t_d + theme(legend.position = "none"), ncol = 2) +
-                     patchwork::plot_annotation(caption = paste0("Points: each complete Hawaiʻi water year. Lines: 10-year running mean. Panels (c) and (d): ", rs_lab, " (Haleakalā Ranger Station, ", scales::comma(round(gauge_meta[id == "USC00511004"]$elevation * 3.28084)), " ft)."),
+                     patchwork::plot_annotation(caption = paste0("Points: each complete Hawaiʻi water year. Lines: 10-year running mean.\nPanels (c) and (d): the two gauges, ", rs_lab, " (Haleakalā Ranger Station, ", scales::comma(round(gauge_meta[id == "USC00511004"]$elevation * 3.28084)), " ft) and ", hn_lab, " (", scales::comma(round(hn_meta$elev_ft)), " ft)."),
                                                 theme = theme(plot.caption = element_text(size = 7))), w = 8.5, h = 6.2)
 save_fig(figs$trend$p, "Summit_rain_trends", 8.5, 6.2)
 
@@ -779,12 +910,13 @@ p_iso_a <- ggplot() + geom_nps_basemap(tiles_a) +
   labs(x = NULL, y = NULL, title = "(a) Where the 79-inch line sits, each year") +
   theme_bw(base_size = 8) + theme(legend.position = "none")
 # Sen's slope line through the median point, for panel (b)
-iso_fit <- data.table::data.table(wy = range(iso_area$wy))[, km2 := stats::median(iso_area$km2) + iso_trend$sen / 10 * (wy - stats::median(iso_area$wy))]
+iso_area_p <- data.table::copy(iso_area)[, km2 := sqmi(km2)]                # plotted in square miles
+iso_fit <- data.table::data.table(wy = range(iso_area$wy))[, km2 := sqmi(stats::median(iso_area$km2) + iso_trend$sen / 10 * (wy - stats::median(iso_area$wy)))]
 # Background: El Niño / La Niña winters shaded; PDO phase as a band along the top
 shade <- climate_wy[wy %in% iso_wy]
-ytop <- max(iso_area$km2) * 1.12
+ytop <- max(iso_area_p$km2) * 1.12
 enso_fill <- c("El Niño" = "#F6D3B5", "La Niña" = "#C9DDEE", "Positive PDO" = "#D9822B", "Negative PDO" = "#3E7CB1")
-p_iso_b <- ggplot(iso_area, aes(wy, km2)) +
+p_iso_b <- ggplot(iso_area_p, aes(wy, km2)) +
   geom_rect(data = shade[enso != "Neutral"], aes(xmin = wy - 0.5, xmax = wy + 0.5, ymin = -Inf, ymax = ytop * 0.955, fill = enso),
             inherit.aes = FALSE, alpha = 0.8) +
   geom_rect(data = shade, aes(xmin = wy - 0.5, xmax = wy + 0.5, ymin = ytop * 0.97, ymax = ytop, fill = phase), inherit.aes = FALSE) +
@@ -792,7 +924,7 @@ p_iso_b <- ggplot(iso_area, aes(wy, km2)) +
   geom_line(color = "grey55", linewidth = 0.4) + geom_point(aes(color = wy), size = 1.8) + yr_col +
   geom_line(data = iso_fit, color = "black", linewidth = 0.7, linetype = "22") +
   scale_y_continuous(limits = c(0, ytop), expand = expansion(mult = c(0, 0.01))) +
-  labs(x = "Hawaiʻi water year", y = "Park area with ≥ 79 in of rain (km²)", title = "(b) How much of the park gets it") +
+  labs(x = "Hawaiʻi water year", y = "Park area with ≥ 79 in of rain (sq mi)", title = "(b) How much of the park gets it") +
   theme_cf + theme(legend.box = "vertical") + guides(fill = guide_legend(nrow = 2, byrow = TRUE), color = guide_colorbar(barwidth = 8, barheight = 0.5))
 figs$shadow <- list(p = patchwork::wrap_plots(p_iso_a, p_iso_b, nrow = 1, widths = c(1.45, 1)), w = 9, h = 5)
 save_fig(figs$shadow$p, "Summit_rain_shadow", 9, 5)
@@ -812,14 +944,14 @@ p_hr <- ggplot(hc, aes(pct, meas, fill = cf, group = cf)) + geom_vline(xintercep
   scale_fill_manual(NULL, values = c(cf_cols[["cf1"]], cf_cols[["cf2"]]) |> stats::setNames(cf_lab[c("cf1", "cf2")]), breaks = unname(cf_lab[c("cf1", "cf2")])) +
   scale_alpha_manual(NULL, values = c(`TRUE` = 1, `FALSE` = 0.35), labels = c(`TRUE` = "Significant (p < 0.05)", `FALSE` = "Not significant")) +
   scale_x_continuous(expand = expansion(mult = 0.2)) +
-  labs(x = "Change, late century vs. present-day run (%)", y = NULL) + theme_cf + theme(legend.box = "vertical")
+  labs(x = "Change, late century vs. present-day simulation (%)", y = NULL) + theme_cf + theme(legend.box = "vertical")
 # save_fig(): writes the PNG to data/park/HALE/Figs/ and returns the plot with its width and height
 # (used by the report's chunk options)
 figs$hrcm <- save_fig(p_hr, "Summit_HRCM_changes", 7, 4.6)
 
-# ---- Figure: the same statistics year by year (present-day run grey; futures purple and red) --
+# ---- Figure: the same statistics year by year (present-day simulation grey; futures purple and red) --
 # All three runs replay the same 19 weather years, so they are overlaid by year of the run
-# (year 1 = water year 1991 in the present-day run; the futures stand for 2081-2099).
+# (year 1 = water year 1991 in the present-day simulation; the futures stand for 2081-2099).
 run_year_x <- scale_x_continuous(breaks = c(1, 5, 10, 15, 19), labels = function(b) paste("Year", b))
 ts_unit <- c(ann = "in", dry_mm = "in", wet_mm = "in", rain_days = "days", cdd_dry = "days", wet_spell = "days",
              heavy = "days", rx1 = "in", hmax = "in")
@@ -835,8 +967,8 @@ p_hts <- ggplot(hts, aes(year, value, color = cfl, group = cfl)) +
   run_year_x + labs(x = NULL, y = NULL) + theme_cf
 figs$hrcm_ts <- save_fig(p_hts, "Summit_HRCM_timeseries", 7.5, 15)
 
-# ---- Figure: when rain falls (observed vs. corrected present-day run; the runs' monthly change) --
-mon_src <- c(observed = "Observed (HCDP)", present = "Present-day run, corrected")
+# ---- Figure: when rain falls (observed vs. corrected present-day simulation; the runs' monthly change) --
+mon_src <- c(observed = "Observed (HCDP)", present = "Present-day simulation, corrected")
 p_mon_a <- ggplot(hr_mon[run %in% names(mon_src), .(src = factor(mon_src[run], mon_src), m = hi_wy_month(month), v = mm / 25.4)], aes(m, v, fill = src)) +
   annotate("rect", xmin = 6.5, xmax = 12.5, ymin = -Inf, ymax = Inf, fill = "grey93") +
   geom_col(position = position_dodge(width = 0.8), width = 0.75) + hi_scale_x_wy_month() +
@@ -864,7 +996,7 @@ save_fig(figs$visits$p, "Summit_visitation", 10, 3.2)
 
 # ---- Figure: visits and water use, today and late in the century ------------------------------
 traj_col <- c(low = "#7DB8A6", mid = "#E1A33B", high = "#B03A2E")
-traj_lab <- c(low = "Low: today's visits held flat", mid = "Mid: back to the 2010-2016 level by 2080", high = "High: back to the record year by 2080")
+traj_lab <- c(low = "Low: today's visits held flat", mid = "Mid: up to the 1990-2009 average by 2080", high = "High: back to the record year by 2080")
 p_dem_a <- ggplot() +
   annotate("rect", xmin = 2080, xmax = 2099, ymin = -Inf, ymax = Inf, fill = "grey92") +
   annotate("text", x = 2089.5, y = -Inf, label = "2080-2099", vjust = -0.6, size = 2.6, color = "grey30") +
@@ -881,7 +1013,7 @@ p_dem_b <- ggplot() +
   geom_col(data = dem_long, aes(factor(month.abb[month], levels = month.abb), value, fill = variable), width = 0.75) +
   geom_point(data = dem_fut_pts, aes(factor(month.abb[month], levels = month.abb), total, color = level), shape = 18, size = 2.6) +
   geom_hline(yintercept = yield[["present"]], linetype = "dashed") +
-  annotate("label", x = 6.5, y = yield[["present"]], label = "Dependable yield, present-day run", size = 2.6, label.size = 0, fill = scales::alpha("white", 0.85)) +
+  annotate("label", x = 6.5, y = yield[["present"]], label = "Dependable yield, present-day simulation", size = 2.6, label.size = 0, fill = scales::alpha("white", 0.85)) +
   scale_fill_manual(NULL, values = c(residents = "#3C8DA3", hq_visitors = "#C9D8A8", campers = "#7DB8A6", haul = "#F2A900"), labels = use_lab, breaks = names(use_lab)) +
   scale_color_manual("2080-2099 total:", values = traj_col, breaks = names(traj_col)) +
   scale_y_continuous(labels = scales::comma) +
@@ -906,6 +1038,23 @@ p_store <- ggplot(low_mon, aes(x, low, color = cf)) +
   scale_color_manual(NULL, values = stats::setNames(cf_cols, cf_lab), guide = "none") +
   run_year_x + labs(x = NULL, y = "Lowest storage reached in the month (% full)") + theme_cf
 figs$storage <- save_fig(p_store, "Summit_lowest_storage", 7.5, 6.5)
+# Same panels at late-century use (2080-2099) with the mid and high visitation trajectories
+fut_lab <- c(mid = "Visits up to the 1990-2009 average", high = "Visits back to the record")
+low_fut <- data.table::rbindlist(lapply(c("mid", "high"), function(k) data.table::rbindlist(lapply(colnames(P), function(r) {
+  tr <- data.table::data.table(date = hr_days, run_tank(P[, r], dem_fut[[k]]))
+  tr[, `:=`(month = as.integer(format(date, "%m")), wy = hi_water_year(as.integer(format(date, "%Y")), as.integer(format(date, "%m"))))]
+  tr[, .(low = 100 * min(storage) / summit_storage, short = sum(short)), by = .(wy, month)][, `:=`(level = k, CF = r)] }))))
+low_fut[, `:=`(cf = factor(cf_lab[CF], cf_lab), lev = factor(paste0(fut_lab[level], " (", sapply(level, function(k) int(round(dem_avg(dem_fut[[k]]), -1))), " gal/day)"),
+                                                               paste0(fut_lab, " (", sapply(names(fut_lab), function(k) int(round(dem_avg(dem_fut[[k]]), -1))), " gal/day)")),
+               x = wy - min(hr_wys) + 1L - 0.5 + (hi_wy_month(month) - 0.5) / 12)]
+p_store_fut <- ggplot(low_fut, aes(x, low, color = cf)) +
+  geom_hline(yintercept = 0, linewidth = 0.4) + geom_line(linewidth = 0.4, alpha = 0.7) +
+  geom_point(aes(shape = short > 0, size = short > 0)) + facet_grid(cf ~ lev) +
+  scale_shape_manual(NULL, values = c(`FALSE` = 16, `TRUE` = 4), labels = c(`FALSE` = "Demand met all month", `TRUE` = "Tanks ran dry")) +
+  scale_size_manual(NULL, values = c(`FALSE` = 0.5, `TRUE` = 1.6), labels = c(`FALSE` = "Demand met all month", `TRUE` = "Tanks ran dry")) +
+  scale_color_manual(NULL, values = stats::setNames(cf_cols, cf_lab), guide = "none") +
+  run_year_x + labs(x = NULL, y = "Lowest storage reached in the month (% full)") + theme_cf
+figs$storage_fut <- save_fig(p_store_fut, "Summit_lowest_storage_late_century", 10, 6.5)
 
 lab_all <- c(cf_lab, observed = "Observed rain, same years (check)")
 need_plot <- need[CF %in% names(lab_all) & !is.na(acres_100)][, cfl := factor(lab_all[CF], lab_all)]
@@ -919,18 +1068,28 @@ p_need <- ggplot(need_plot, aes(gpd, acres_100, color = cfl, linetype = cfl)) +
   guides(color = guide_legend(nrow = 2, byrow = TRUE), linetype = guide_legend(nrow = 2, byrow = TRUE))
 figs$need <- save_fig(p_need, "Summit_catchment_needed", 6.5, 4)
 
-# ---- Figure: severe storms, past (NWS alerts for the summit zone) and future (strong-wind hours) ----
+# ---- Figure: 2026 against every calendar year since 1990 (rain through the year) -------------------
+cum_avg <- obs_cum[y < r26$y1 & y %in% obs_cy[n >= 365]$y, .(cum_in = mean(cum_in)), by = doy][doy <= 365]
+p_26 <- ggplot(obs_cum[y < r26$y1], aes(doy, cum_in, group = y)) +
+  geom_line(color = "grey75", linewidth = 0.35) +
+  geom_line(data = cum_avg, aes(doy, cum_in), inherit.aes = FALSE, color = "grey35", linewidth = 0.7, linetype = "22") +
+  geom_line(data = obs_cum[y == r26$y1], color = "#B03A2E", linewidth = 1.2) +
+  annotate("text", x = max(obs_cum[y == r26$y1]$doy), y = r26$ytd_in, label = r26$y1, color = "#B03A2E", hjust = -0.15, fontface = "bold", size = 3.4) +
+  annotate("text", x = 365, y = max(cum_avg$cum_in), label = "Average year", color = "grey35", hjust = 1, vjust = 1.6, size = 2.8) +
+  scale_x_continuous(breaks = cumsum(c(1, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30)), labels = month.abb, expand = expansion(mult = c(0, 0.06))) +
+  labs(x = NULL, y = "Rain so far this year (inches)") + theme_cf
+figs$rain2026 <- save_fig(p_26, "Summit_rain_2026", 7, 4)
+
+# ---- Figure: severe storms, past (NWS alerts for the summit zone) and the wettest day each water year ----
 alert_keep <- c("High Wind Warning", "Tropical Storm Warning", "Hurricane Warning", "Winter Storm Warning")
 al_y <- alerts[name %in% alert_keep, .N, by = .(y = as.integer(format(issue, "%Y")), name)][, name := factor(name, alert_keep)]
 p_st_a <- ggplot(al_y, aes(y, N, fill = name)) + geom_col(width = 0.8) +
   scale_fill_manual(NULL, values = c("#3C8DA3", "#E1A33B", "#B03A2E", "#9ECAE1")) +
   scale_y_continuous(breaks = function(l) seq(0, ceiling(l[2]), 1)) +
   labs(x = "Calendar year", y = "Warnings issued", title = "(a) NWS warnings, Haleakalā summit zone") + theme_cf + guides(fill = guide_legend(nrow = 2))
-p_st_b <- ggplot(wind_wy[, .(cfl = factor(cf_lab[run], cf_lab), year = wy - min(hr_wys) + 1L, strong_h)], aes(year, strong_h, color = cfl)) +
-  geom_line(linewidth = 0.5, alpha = 0.85) + geom_point(size = 1.4) + run_year_x +
-  scale_color_manual(NULL, values = stats::setNames(cf_cols, cf_lab)) +
-  labs(x = NULL, y = paste0("Hours with wind ≥ ", round(wind_thr), " mph"), title = "(b) Strong-wind hours, model runs") +
-  theme_cf + guides(color = guide_legend(nrow = 3))
+p_st_b <- ggplot(wd, aes(wy, rx1_in)) + geom_col(aes(fill = wy == max(wy)), width = 0.75, show.legend = FALSE) +
+  scale_fill_manual(values = c(`FALSE` = "#9ECAE1", `TRUE` = "#B03A2E")) +
+  labs(x = "Hawaiʻi water year", y = "Wettest day (inches)", title = "(b) Wettest day each year at the catchment") + theme_cf
 figs$storms <- list(p = patchwork::wrap_plots(p_st_a, p_st_b, nrow = 1), w = 9, h = 3.8)
 save_fig(figs$storms$p, "Summit_storms", 9, 3.8)
 
@@ -973,25 +1132,6 @@ figs$cells <- save_fig(p_cells, "Summit_rain_cells", 6.5, 7.2)
 ```
 
 ```{r proc-tables, include = FALSE}
-# Small helpers for table cells: hcv() one row of hr_chg; in1()/d0() format inches and days;
-# num()/int()/pc()/sig() (hi_src/hi_report_helpers.R) format numbers, integers, signed % and
-# rounded counts
-hcv <- function(x, y) hr_chg[hr_chg$cf == x & hr_chg$m == y]
-in1 <- function(mm) num(mm / 25.4, 1)
-d0 <- function(v) num(v, 0)
-bluf_m <- c(ann = in1, dry_mm = in1, rain_days = d0, cdd_dry = d0)
-acres_at <- function(x) need[need$CF == x & need$gpd == dem_gpd]$acres_100
-yield_cell <- function(x) paste0(int(yield[[x]]), " (", pc(100 * (yield[[x]] / yield[["present"]] - 1), 0), ")")
-short_cell <- function(x) paste0(int(short_sum[CF == x]$short_days), " (", short_sum[CF == x]$years_short, " of ", length(hr_wys), " years)")
-tabs$bluf <- data.table::data.table(
-  Measure = c("Annual rain (in per year)", "Dry-season rain, May-Oct (in per year)", "Rain days (≥ 0.04 in) per year", "Longest dry-season dry spell (days, average year)",
-              "Dependable yield (gal/day, met on every day)",
-              paste0("Days demand is not met, ", length(hr_wys), " years ", "{{ASSUMPTION}}"), paste0("Catchment needed for ", int(dem_gpd), " gal/day (acres)")),
-  present = c(sapply(names(bluf_m), function(m) bluf_m[[m]](hcv("cf1", m)$present)), int(yield[["present"]]), short_cell("present"), num(acres_at("present"), 2)),
-  cf1 = c(sapply(names(bluf_m), function(m) paste0(bluf_m[[m]](hcv("cf1", m)$future), " (", pc(hcv("cf1", m)$pct, 0), ")")), yield_cell("cf1"), short_cell("cf1"),
-          paste0(num(acres_at("cf1"), 2), " (", pc(100 * (acres_at("cf1") / acres_at("present") - 1), 0), ")")),
-  cf2 = c(sapply(names(bluf_m), function(m) paste0(bluf_m[[m]](hcv("cf2", m)$future), " (", pc(hcv("cf2", m)$pct, 0), ")")), yield_cell("cf2"), short_cell("cf2"),
-          paste0(num(acres_at("cf2"), 2), " (", pc(100 * (acres_at("cf2") / acres_at("present") - 1), 0), ")")))
 # Water use by place: what the water is used for there, who uses it, gallons per person per day
 # (low / central / high) and gallons a day, today and late in the century. Places on the drinking-water
 # system that the model does not count separately, and the summit toilets (a separate non-potable
@@ -1006,7 +1146,7 @@ tabs$use <- data.table::data.table(
                  "Restrooms (flush toilets and sinks) (FMSS, 2026)",
                  "Water for campers; the campground's two toilets are vault toilets, which use no water (OPH, 2023)",
                  "Employees' restroom and kitchen, and the comfort-station sinks (OPH, 2023)",
-                 "**Not this system.** The comfort-station toilets flush with rain off the visitor center's parking lot, held in underground cisterns; in the dry season, non-potable water is hauled up from a 100,000-gal tank (OPH, 2023; NPS, 2024)",
+                 "**Not this system.** The comfort-station toilets flush with rain off the visitor center's parking lot, held in underground cisterns; in the dry season, non-potable water is hauled up from a 100,000-gal tank (OPH, 2023; NPS, 2024a)",
                  "Offices, sinks and a bunkhouse shower; the maintenance yard's two toilets are vault toilets. The summit truck fills at the maintenance area (FMSS, 2026; OPH, 2023)",
                  paste0("11 hydrants at headquarters and the maintenance area (FMSS, 2026); ", int(fire_gal), " gal held in the treated tank (NPS, 1960)"), ""),
   Users = c(paste0(res_units, " housing units (FMSS, 2026) x ", res_per_unit, " people {{ASSUMPTION}}"),
@@ -1022,10 +1162,53 @@ tabs$use <- data.table::data.table(
   `2080-2099, mid visits, gal/day` = use_gpd(dem_fut$mid))
 # Future names in the headers coloured as in the figures (classes cf1/cf2, defined in the report's CSS)
 cf_span <- function(x) paste0('<span class="', x, '">', cf_lab[[x]], "</span>")
-data.table::setnames(tabs$bluf, c("Measure", cf_lab[["present"]], cf_span("cf1"), cf_span("cf2")))
+# Vulnerability ratings (Vulnerability summary), as in the other Water for People assessments: exposure (how much a
+# climate stress changes in each future) and sensitivity (how strongly the system feels it), Low / Moderate /
+# High or More information needed. The ratings are judgments; the basis column gives the numbers behind them.
+hv <- function(fut, meas, what = "pct") { r <- hr_chg[hr_chg$cf == fut & hr_chg$m == meas][[what]]; stopifnot(length(r) == 1); r }
+ypc <- function(f) 100 * (yield[[f]] / yield[["present"]] - 1)
+p30 <- function(rn) { r <- fire_dry[fire_dry$run == rn]$p30; stopifnot(length(r) == 1); r }
+sdays <- function(rn) { r <- short_sum[short_sum$CF == rn]$short_days; stopifnot(length(r) == 1); r }
+tabs$vuln <- data.table::data.table(
+  Factor = c("Rain at the catchment", "Dry seasons and droughts", "Storage and treatment", "Water demand", "Wildfire", "Water quality", "Severe storms", "Water rights"),
+  e1 = c("Moderate", "Moderate", "Moderate", "Moderate", "Moderate", "Moderate", "More information needed", "Not assessed"),
+  e2 = c("High", "High", "High", "Moderate", "High", "Moderate", "More information needed", "Not assessed"),
+  Sensitivity = c("High", "High", "High", "High", "Moderate", "Low", "High", "Not assessed"),
+  Basis = c(
+    paste0("Annual rain falls ", num(abs(hv("cf1", "ann")), 0), "% and ", num(abs(hv("cf2", "ann")), 0), "%, dry-season rain ", num(abs(hv("cf1", "dry_mm")), 0), "% and ", num(abs(hv("cf2", "dry_mm")), 0),
+           "%, and the dependable yield ", num(abs(ypc("cf1")), 0), "% and ", num(abs(ypc("cf2")), 0), "%. The catchment is the only source, and it already supplies less than the park's estimated use (",
+           int(yield[["present"]]), " against ", int(dem_gpd), " gallons a day)."),
+    paste0("The longest dry-season dry spell grows ", num(hv("cf1", "cdd_dry"), 0), "% and ", num(hv("cf2", "cdd_dry"), 0), "%, and years with a 30-day dry spell rise from ",
+           int(p30("present")), "% to ", int(p30("cf1")), "% and ", int(p30("cf2")), "%. The tanks already run low late in the dry season."),
+    paste0("At today's use, days demand is not met rise from ", int(sdays("present")), " to ", int(sdays("cf1")), " and ", int(sdays("cf2")),
+           " over 19 years. Full tanks hold about ", int((summit_storage - fire_gal) / dem_gpd), " days of use, but only 50,000 gallons are treated, and the filters treat about ",
+           int(filter_gpd), " gallons a day."),
+    paste0("With the visitation trajectories, late-century use is ", int(round(dem_avg(dem_fut$low), -1)), "-", int(round(dem_avg(dem_fut$high), -1)),
+           " gallons a day in both futures, and the park expects demand to grow (NPS, 2024a). Use already exceeds the dependable yield. No meter records were available, so more information is needed."),
+    paste0("Years with a 30-day dry spell, long enough for grasses to carry large fires (NPS, 2024a), rise to ", int(p30("cf1")), "% and ", int(p30("cf2")),
+           "%, and the park expects more fire in its high shrublands (NPS, 2024a). The catchment's wood framing is above ground, and fighting a fire draws on the drinking-water tanks."),
+    "Longer dry spells let more dust and droppings build up before the first flush, and fire adds ash (Macomber, 2020). The water is filtered and chlorinated, and it met all drinking-water standards in 2023 (Office of the Governor, 2023).",
+    "The climate model cannot show whether storms become more common, and published projections disagree (Murakami et al., 2013; Frazier et al., 2023). A 2026 storm destroyed about 60% of the catchment (Haleakalā National Park staff, personal communication, 2026).",
+    "The system catches rain on the park's own catchment and draws on no stream or aquifer."))
+stopifnot(nrow(tabs$vuln) == 8)
+# Using the fire reserve for supply (Supply and storage)
+fp_lab <- c(mid_today = "Today's use", mid = "Late century, visits up to the 1990-2009 average", high = "Late century, visits back to the record")
+tabs$fire <- fire_pool[, .(Use = paste0(fp_lab[level], " (", int(gpd), " gal/day)"), Run = c(present = cf_lab[["present"]], cf1 = cf_span("cf1"), cf2 = cf_span("cf2"))[CF],
+                           `Reserve held: days demand not met` = int(held_short), `Reserve used: days running on fire water` = int(fire_in_use),
+                           `Reserve used: days with no water` = int(pool_dry), `Reserve used: days with no fire reserve` = int(no_reserve))]
+data.table::setnames(tabs$vuln, c("e1", "e2"), c(paste("Exposure:", cf_span("cf1")), paste("Exposure:", cf_span("cf2"))))
 
-rec_lab <- c(setNames(paste0(c("Summit District gauge", "Kula gauge"), " (", g_trend[match(gauge_use, site)]$years, ")"), gauge_use),
+rec_lab <- c(setNames(paste0("Summit District gauge (", g_trend[site == rs_lab]$years[1], ")"), rs_lab),
+             setNames(paste0("HaleNet Park HQ, HN-151 (", g_trend[site == hn_lab]$years[1], ")"), hn_lab),
+             setNames(paste0("Kula gauge (", g_trend[site == gauge_use[["USC00515000"]]]$years[1], ")"), gauge_use[["USC00515000"]]),
              `HCDP map, Summit District` = paste0("HCDP rain maps, Summit District (", g_trend[site == "HCDP map, Summit District"]$years[1], ")"))
+tabs$bias <- rbind(bc[, .(Correction = c(LS = "Linear scaling, by season (used)", QDM = "Quantile delta mapping", LOCI = "Local intensity scaling")[method],
+                         `Rain days` = num(rain_days, 2), `Rain per rain day` = num(sdii, 2), `Driest 3 years (in)` = int(dry3),
+                         `Yield: today / CF1 / CF2` = paste(int(y0), int(y1), int(y2), sep = " / "),
+                         `Shortfall days: today / CF1 / CF2` = paste(int(s0), int(s1), int(s2), sep = " / "))],
+                   data.table::data.table(Correction = "Observed rain, same years (check)", `Rain days` = "1.00", `Rain per rain day` = "1.00",
+                                          `Driest 3 years (in)` = int(bc_obs$dry3), `Yield: today / CF1 / CF2` = int(yield[["observed"]]),
+                                          `Shortfall days: today / CF1 / CF2` = int(bc_obs$s0)))
 tabs$trend <- g_trend[, .(Measure = factor(idx[index], idx), rec = factor(rec_lab[site], rec_lab),
                           v = ifelse(site == "HCDP map, Summit District" & index %in% c("wet_days", "cdd_dry_season", "heavy_days"), "—",
                                      paste0(ifelse(sen > 0, "+", ""), num(pct_dec, 1), "%", ifelse(p < 0.05, "*", ""))))]
@@ -1035,41 +1218,71 @@ tabs$hrcm <- merge(hr_chg[, .(m, cf, present, future, pct, p)], hr_bias[, .(m, r
   , .(Measure = hr_meas[m], cf = cf_lab[cf], v = paste0(pc(pct, 0), ifelse(p < 0.05, "*", "")), ratio_raw, ratio)]
 tabs$hrcm <- data.table::dcast(tabs$hrcm, Measure + ratio_raw + ratio ~ cf, value.var = "v")[match(hr_meas, Measure)]
 data.table::setnames(tabs$hrcm, cf_lab[c("cf1", "cf2")], c(cf_span("cf1"), cf_span("cf2")))
-tabs$hrcm[, `:=`(`Present-day run ÷ observed, before correction` = ifelse(is.na(ratio_raw), "—", num(ratio_raw, 2)),
+tabs$hrcm[, `:=`(`Present-day simulation ÷ observed, before correction` = ifelse(is.na(ratio_raw), "—", num(ratio_raw, 2)),
                  `... after correction` = ifelse(is.na(ratio), "—", paste0(num(ratio, 2), ifelse(ratio < 2 / 3 | ratio > 1.5, " (caution)", ""))))][
   , c("ratio_raw", "ratio") := NULL]
 ```
 
-# Appendix A: How the analysis was done
+# Appendix B: Methods and Data
 
-**Question.** Could the Summit District's rain catchment, with its `r int(summit_storage)` gallons of storage, meet the park's needs under the two climate futures? The analysis follows the NPS approach of bounding the future with two divergent climate futures (Lawrence et al., 2021; Runyon et al., 2024) and uses the two futures already defined for HALE (NPS, 2023).
+**Describing the future.** This assessment follows the NPS approach to climate-change scenario planning, which bounds an uncertain future with two divergent but plausible climate futures rather than a single forecast (Lawrence et al., 2021; Runyon et al., 2024). It uses the two futures the NPS has already defined for HALE (NPS, 2023) to test whether the Summit District's rain catchment, with its `r int(summit_storage)` gallons of storage, could meet the park's needs under each.
 
 **Observed rain.** The HCDP rain maps: daily rain maps from the Hawaiʻi Climate Data Portal (Longman et al., 2019) on a 250-m grid, averaged over the nine cells around the catchment (a block about `r num(blk_km(hc_sf), 1)` km across). The record runs from 1990 through `r format(obs_last, "%B %e, %Y")`; Hawaiʻi water years `r min(base_wy)`-`r max(base_wy)` are complete. `r length(obs_na_days)` day (`r paste(format(obs_na_days), collapse = ", ")`) is missing at the source; yearly totals that include it are scaled up by the share of days observed, as for the gauges. The maps describe current rain and the rain shadow, and Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)` set the correction of the climate model's rain (below). Long-term trends use the park's own rain gauge, the Summit District gauge (GHCN-Daily station `r names(gauge_use)[1]`, Haleakalā Ranger Station; Menne et al., 2012), Hawaiʻi water years `r min(rs$water_year)`-`r max(rs$water_year)`, and the Kula gauge (Kula Branch Station, `r min(gi[site == gauge_use[[2]]]$water_year)`-`r max(gi[site == gauge_use[[2]]]$water_year)`). A water year counts when at least 90% of its days were observed. Within those years, rain totals and counts of rain days and heavy days are scaled up by the share of days observed (`calc_precip_indices()`, `scale_missing = TRUE`), so a year with gaps does not look drier. This matters at the Summit District gauge, whose gaps are not spread evenly: `r int(sum(rs[water_year >= 2001]$n_missing))` of its `r int(sum(rs$n_missing))` missing days fall in Hawaiʻi water years 2001-`r max(rs$water_year)`. Counting missing days as dry instead would give a rain-day decline of `r num(abs(rs_noscale$pct_dec), 1)`% per decade (`r ifelse(rs_noscale$p < 0.01, "p < 0.01", paste("p =", num(rs_noscale$p, 2)))`), against `r num(abs(g_trend[site == rs_lab & index == "wet_days"]$pct_dec), 1)`% with scaling. Using only years with at most 3 missing days gives `r pc(rs_strict$pct_dec, 1)` per decade (p = `r num(rs_strict$p, 2)`), but that leaves out most of the 2000s, so it cannot tell a real decline from the gaps. Trends are Sen's slope with the Mann-Kendall test (Sen, 1968; Mann, 1945; Kendall, 1970). Over the Hawaiʻi water years both cover, the Summit District gauge and the HCDP rain maps agree on year-to-year totals (r = `r num(ov_r, 2)`).
 
+```{r app-helpers, include = FALSE}
+# The report's text helpers, for the appendix text (the appendix is knit before the report's values chunk)
+pfmt <- function(p) ifelse(p < 0.01, "p < 0.01", paste("p =", num(p, 2)))
+EN <- function(ph) iso_enso[iso_enso$enso == ph]$km2
+SE <- function(ph) summit_enso[summit_enso$enso == ph]$inch
+SP <- function(ph, col = "inch") summit_pdo[summit_pdo$phase == ph][[col]]
+WC <- function(x, y, what = "pct") { r <- wind_chg[wind_chg$cf == x & wind_chg$m == y][[what]]; stopifnot(length(r) == 1); r }
+PDO_neg_since <- { x <- climate_wy[!is.na(phase) & wy <= max(iso_wy)][order(wy)]; r <- rle(x$phase == "Negative PDO"); n <- length(r$values); if (r$values[n]) x$wy[nrow(x) - r$lengths[n] + 1] else NA }
+```
+
+**The rain shadow is widening.** No standard rain amount marks the edge of a rain shadow, and no published threshold for Haleakalā was found. This report uses the line where 79 inches (2,000 mm) of rain falls a year, which crosses the park between its wet windward slopes and the dry summit `r assume("2,000 mm marks the edge of the rain shadow")`. Drawn from the HCDP rain maps for each year since `r min(iso_wy)`, that line pulls back east over time, toward the windward slopes (`r fref("shadow")`a). The park area receiving at least 79 inches fell from `r int(sqmi(iso_trend$first))` square miles in Hawaiʻi water years `r iso_per$lab[1]` to `r int(sqmi(iso_trend$last))` square miles in `r iso_per$lab[n_per]` (of `r int(sqmi(grid_km2))` square miles mapped), a decline of `r num(abs(sqmi(iso_trend$sen)), 1)` square miles per decade (significant; `r pfmt(iso_trend$p)`; `r fref("shadow")`b). The choice of line matters only somewhat. The area above 3,000 mm (118 inches) shrinks significantly too (`r num(abs(sqmi(iso_sens[mm == 3000]$sen)), 1)` square miles per decade; `r pfmt(iso_sens[mm == 3000]$p)`). The area above 1,000 mm (39 inches) shrinks by a similar amount, but not significantly (`r num(abs(sqmi(iso_sens[mm == 1000]$sen)), 1)` square miles per decade; `r pfmt(iso_sens[mm == 1000]$p)`). Part of any apparent shift could also come from the gauges behind the HCDP rain maps, which are few at high elevations (Thrasher et al., 2026).
+
+**El Niño and La Niña.** The area also varies with El Niño and La Niña, defined by NOAA's Oceanic Niño Index as winters (December-February) at least 0.5 °C warmer or cooler than normal in the tropical Pacific (NOAA CPC, 2026; `r fref("shadow")`b). It averaged `r int(sqmi(EN("El Niño")))` square miles in El Niño years, `r int(sqmi(EN("La Niña")))` in La Niña years and `r int(sqmi(EN("Neutral")))` in neutral years (Kruskal-Wallis test, `r pfmt(iso_enso_kw)`; Kruskal and Wallis, 1952), consistent with dry El Niño winters (Chu and Chen, 2005). At the Summit District, however, El Niño and La Niña years were about equally dry (`r int(SE("El Niño"))` and `r int(SE("La Niña"))` inches), and both were drier than neutral years (`r int(SE("Neutral"))` inches; HCDP rain maps, Hawaiʻi water years `r min(summit_cl$wy)`-`r max(summit_cl$wy)`; Wilcoxon rank-sum tests with Holm's correction, `r pfmt(summit_enso_p[["neu_en"]])` and `r pfmt(summit_enso_p[["neu_ln"]])`; Holm, 1979), though each group has only 10 to 13 years. One possible reason is that the trade-wind inversion forms more often in La Niña dry seasons at Haleakalā (Longman et al., 2015b). At the tanks, a La Niña forecast does not mean a wet year.
+
+```{r fig-shadow, fig.width = figs$shadow$w, fig.height = figs$shadow$h, fig.cap = fcap("shadow", paste0("Where the 79-inch (2,000-mm) rain line falls each Hawaiʻi water year, colored by year (a), and the park area receiving at least that much rain each year, with its trend (dashed) (b). In (b), shading marks El Niño and La Niña years, and the band along the top the phase of the Pacific Decadal Oscillation (NOAA CPC, 2026; NOAA NCEI, 2026a). HCDP rain maps, Hawaiʻi water years ", min(iso_wy), "-", max(iso_wy), "."))}
+figs$shadow$p
+```
+
+**The Pacific Decadal Oscillation.** The Pacific Decadal Oscillation (PDO) is a slower relative of El Niño, strongest in the North Pacific, whose phases can last 20 to 30 years (Frazier et al., 2018; NOAA NCEI, 2026a). The two are linked, and the PDO can strengthen or weaken El Niño's effects (Chu and Chen, 2005). Across Hawaiʻi, rain tends to fall short while the PDO is positive, and an El Niño during a positive PDO brings a drier winter than an El Niño alone (Chu and Chen, 2005; Frazier et al., 2018). The PDO has been negative every year since `r PDO_neg_since` (`r fref("shadow")`b), which would normally favor wetter years. The Summit District does not follow this pattern either. Its positive-PDO years were wetter, averaging `r int(SP("Positive PDO"))` inches against `r int(SP("Negative PDO"))`, partly because more of them were neutral years. Rain rose with the PDO index, but not significantly (`r pfmt(summit_pdo_cor$p.value)`). Statewide, El Niño and the PDO cause most of the swings in rain from year to year and decade to decade, and they can hide or exaggerate the long-term trend for decades at a time (Frazier et al., 2023). How they will change is uncertain; scientists do not yet agree on whether El Niño's swings will grow or shrink in a warmer climate (Zhang et al., 2016). Projections for Hawaiʻi also disagree on how much rain will change, and even in which direction, though they point to drier leeward areas (Frazier et al., 2023).
+
 **Reservations.** Hosmer Grove Campground (facility 10068557) and summit sunrise (facility 253731) bookings come from the RIDB/Recreation.gov historical reservation files for fiscal years 2017-2025 (RIDB, 2026), downloaded and filtered by `get_ridb_reservations()`. Reservations repeated in two yearly files are counted once, each is assigned to the fiscal year of its start date, and only complete fiscal years are shown. The files do not flag cancellations, so nights can show more bookings than sites.
 
-**Water use and visits.** Use is built for each month from the system's users (`proc-demand`; `r tref("use")`). It is averaged over visits and Hosmer Grove camping in `r min(dem_yrs)`-`r max(dem_yrs)` (IRMA recreation visits; RIDB camper-nights, the reported party size times nights). The central rate for visitors stopping at headquarters is searched in 0.01-gallon steps between the low and high rates. It is the rate at which the present-day run's tanks overflow closest to 2.5 times a year, the middle of the two to three the park reports (NPS, 2024). Future visits follow straight lines from today's visits, placed at `r y0`, to each trajectory's level in `r vis_reach`, then stay flat through 2099; the late-century use takes the 2080-2099 average, which is `r num(vis_fut[level == "mid"]$visitors / 1e6, 2)` million visits a year for the mid trajectory and `r num(vis_fut[level == "high"]$visitors / 1e6, 2)` million for the high. Campers scale with visits, up to every space at Hosmer Grove (`r hosmer_cap$people` people) every night; the summit haul scales with visits; residents stay the same. Monthly visits were tested against monthly HCDP rain at the catchment, with month and year effects and 2020-2021 left out (p = `r num(vis_rain_p, 2)`); rain was not significant, so it is left out of the trajectories. The check against the NPS energy and water database (EDB, 2026) uses its drinking-water rows with no cost for building HQ-24, the Haleakalā Visitor Center: one total for each of fiscal years `r edb_sys$fy[1]` and `r edb_sys$fy[2]`, dated `r format(edb_sys$to[1], "%B %e, %Y")` and `r format(edb_sys$to[2], "%B %e, %Y")`. Each is divided by the days in its fiscal year and compared with the central use computed from that fiscal year's monthly visits, with campers at their average. That building's rows with a cost are paid deliveries. The park's other water rows are for Kīpahulu, a different system, or are small charges to headquarters buildings in October 2022.
+**Water use and visits.** Use is built for each month from the system's users (`proc-demand`; `r tref("use")`). It is averaged over visits and Hosmer Grove camping in `r min(dem_yrs)`-`r max(dem_yrs)` (IRMA recreation visits; RIDB camper-nights, the reported party size times nights). The central rate for visitors stopping at headquarters is searched in 0.01-gallon steps between the low and high rates. It is the rate at which the tanks, run on observed rain at the catchment (HCDP, Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)`), overflow closest to 2.5 times a year, the middle of the two to three the park reports (NPS, 2024a). The park's figure is a staff member's estimate of recent years, given at a workshop recorded in its climate assessment (NPS, 2024a); no record of overflow dates was found. The observed rain used here is from 1991-2009, the years the model runs share, so the calibration assumes overflows were about as frequent then. Observed rain is used because the model's present-day simulation has too few rain days and too much rain on each (`r tref("hrcm")`), which changes how often the tanks fill. Calibrated on the present-day simulation instead, the rate would be `r num(vis_rate_mid_model, 2)` gallons and today's use about `r int(dem_gpd_model)` gallons a day, against `r num(vis_rate_mid, 2)` gallons and `r int(dem_gpd)`. Future visits follow straight lines from today's visits, placed at `r y0`, to each trajectory's level in `r vis_reach`, then stay flat through 2099; the late-century use takes the 2080-2099 average, which is `r num(vis_fut[level == "mid"]$visitors / 1e6, 2)` million visits a year for the mid trajectory and `r num(vis_fut[level == "high"]$visitors / 1e6, 2)` million for the high. Campers scale with visits, up to every space at Hosmer Grove (`r hosmer_cap$people` people) every night; the summit haul scales with visits; residents stay the same. Monthly visits were tested against monthly HCDP rain and mean temperature at the catchment in one model (HCDP monthly temperature maps, averaged over the same nine cells; Longman et al., 2019), with month and year effects and 2020-2021 left out (`r nrow(vis_rain)` months; rain p = `r num(vis_rain_p, 2)`, temperature p = `r num(vis_temp_p, 2)`). Neither was significant, so both are left out of the trajectories. The check against the NPS energy and water database (EDB, 2026) uses its drinking-water rows with no cost for building HQ-24, the Haleakalā Visitor Center: one total for each of fiscal years `r edb_sys$fy[1]` and `r edb_sys$fy[2]`, dated `r format(edb_sys$to[1], "%B %e, %Y")` and `r format(edb_sys$to[2], "%B %e, %Y")`. Each is divided by the days in its fiscal year and compared with the central use computed from that fiscal year's monthly visits, with campers at their average. The database gives only an end date for each total. If the `r edb_sys$fy[2]` total covers only October to `r format(edb_sys$to[2], "%B %e")`, it comes to `r int(round(edb_sys$gpd_to[2], -1))` gallons a day instead of `r int(round(edb_sys$gpd[2], -1))`. That building's rows with a cost are paid deliveries. The park's other water rows are for Kīpahulu, a different system, or are small charges to headquarters buildings in October 2022.
 
 ```{r tab-use}
 knitr::kable(tabs$use, align = "llllrr", escape = FALSE,
-  caption = tcap("use", paste0("Where the Summit District system's water is used, what for, and how much. Low and high rates bound the use; the central visitor rate is the one at which the model's tanks overflow as often as the park reports. Today: ", min(dem_yrs), "-", max(dem_yrs), " visits and camping. Late century: the 2080-2099 average of the mid visitation trajectory.")))
+  caption = tcap("use", paste0("Where the Summit District system's water is used, what for, and how much. Low and high rates bound the use; the central visitor rate is the one at which the tanks, run on observed rain, overflow as often as the park reports. Today: ", min(dem_yrs), "-", max(dem_yrs), " visits and camping. Late century: the 2080-2099 average of the mid visitation trajectory.")))
 ```
 
 **Park alerts.** Outages, closures and drought warnings come from the project's archive of the alerts the park posted, captured as daily snapshots from January 2019 through `r format(pa_last_seen, "%B %e, %Y")` (NPS, 2026). The snapshots have gaps, so an alert's first and last dates are approximate.
 
-**Storms.** Past storms come from NOAA's Storm Events Database (NOAA NCEI, 2026b; Hawaiʻi records 1996 on, read by `get_storm_events()`; wind magnitudes are gusts in knots, converted to mph) and the Iowa Environmental Mesonet archive of National Weather Service alerts for the Haleakalā summit zone, HIZ022 (IEM, 2026; `get_nws_alerts()`). Storm Events for 2026 run through `r format(max(storm_ev$date, na.rm = TRUE), "%B %Y")` at the time of download. Future wind is the regional climate model's hourly 10-m wind (`U10`, `V10`), downloaded for the nine cells around the catchment (`hi_hrcm_download_wind()`) and averaged over the same 4 cells as the rain. *Strong wind* is an hour at or above the present-day run's 99th percentile, `r int(wind_thr)` mph. Changes are tested with the same paired t-test as rain. The model's wind is not corrected against observations, so only its changes are used.
+**Storms.** Past storms come from NOAA's Storm Events Database (NOAA NCEI, 2026b; Hawaiʻi records 1996 on, read by `get_storm_events()`; wind magnitudes are gusts in knots, converted to mph) and the Iowa Environmental Mesonet archive of National Weather Service alerts for the Haleakalā summit zone, HIZ022 (IEM, 2026; `get_nws_alerts()`). Storm Events for 2026 run through `r format(max(storm_ev$date, na.rm = TRUE), "%B %Y")` at the time of download. Future wind is the regional climate model's hourly 10-m wind (`U10`, `V10`), downloaded for the nine cells around the catchment (`hi_hrcm_download_wind()`) and averaged over the same 4 cells as the rain. "Strong wind" is an hour at or above the present-day simulation's 99th percentile, `r int(wind_thr)` mph. Changes are tested with the same paired t-test as rain. The strongest hourly wind each year averages `r int(WC("cf1", "max_mph", "present"))` mph in the present-day simulation, against `r int(WC("cf1", "max_mph", "future"))` and `r int(WC("cf2", "max_mph", "future"))` mph in the two futures, and hours of strong wind change by `r pc(WC("cf1", "strong_h"), 0)` and `r pc(WC("cf2", "strong_h"), 0)`; none of these changes is significant. The wettest day of each water year (`r fref("storms")`b) and the rain through each calendar year (`r fref("rain2026")`) come from the HCDP rain maps at the catchment. The model's wind is not corrected against observations, so only its changes are used.
 
-**Future rain.** The Hawaiʻi Regional Climate Model (HRCM; Zhang, 2017) is the WRF weather model run on a 0.8-km grid. Its present-day run is driven by observed 1990-2009 weather; each late-century run adds the average change projected by 12 CMIP5 global models under RCP 4.5 or RCP 8.5 to that same weather (pseudo-global warming; Wang, 2017; Zhang et al., 2016). The runs were downloaded hourly for the nine 0.8-km cells around the catchment (`hi_hrcm_download()`), and the `r nrow(hr_cells)` cells whose block is best centred on it are averaged (a block about `r num(blk_km(hr_sf), 1)` km across, mapped in `r fref("cells")`), summed to Hawaiʻi Standard Time days, and compared run against run for Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)`. Model rain is incomplete on `r nrow(hr_miss)` days, because of a gap in the source data or the hour at which a run's running total restarts (`hi_hrcm_cell_rain()`): `r hr_miss_txt`. Each is filled from its valid hours, scaled up to a full day. `r d_acres <- max(abs(merge(need_dry, need[CF %in% names(cf_lab) & gpd == dem_gpd], by = c("CF", "gpd"))[, acres_100.x - acres_100.y])); d_days <- max(abs(short_dry[names(cf_lab)] - short_sum[match(names(cf_lab), CF)]$short_days)); if (d_acres == 0 && d_days == 0) "Counting them as dry instead changes neither the catchment needed nor the days demand is not met." else paste0("Counting them as dry instead changes the catchment needed by at most ", num(d_acres, 1), " acres and the days demand is not met by at most ", int(d_days), ".")` Differences were tested with a paired t-test on the `r length(hr_wys)` Hawaiʻi water years, because the runs share the same weather years (as in Zhang et al., 2016).
+**Future rain.** The Hawaiʻi Regional Climate Model (HRCM; Zhang, 2017) is the WRF weather model run on a 0.8-km grid. Its present-day simulation is driven by observed 1990-2009 weather; each late-century run adds the average change projected by 12 CMIP5 global models under RCP 4.5 or RCP 8.5 to that same weather (pseudo-global warming; Wang, 2017; Zhang et al., 2016). The runs were downloaded hourly for the nine 0.8-km cells around the catchment (`hi_hrcm_download()`), and the `r nrow(hr_cells)` cells whose block is best centered on it are averaged (a block about `r num(blk_km(hr_sf), 1)` km across, mapped in `r fref("cells")`), summed to Hawaiʻi Standard Time days, and compared run against run for Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)`. Model rain is incomplete on `r nrow(hr_miss)` days, because of a gap in the source data or the hour at which a run's running total restarts (`hi_hrcm_cell_rain()`): `r hr_miss_txt`. Each is filled from its valid hours, scaled up to a full day. `r d_acres <- max(abs(merge(need_dry, need[CF %in% names(cf_lab) & gpd == dem_gpd], by = c("CF", "gpd"))[, acres_100.x - acres_100.y])); d_days <- max(abs(short_dry[names(cf_lab)] - short_sum[match(names(cf_lab), CF)]$short_days)); if (d_acres == 0 && d_days == 0) "Counting them as dry instead changes neither the catchment needed nor the days demand is not met." else paste0("Counting them as dry instead changes the catchment needed by at most ", num(d_acres, 1), " acres and the days demand is not met by at most ", int(d_days), ".")` Differences were tested with a paired t-test on the `r length(hr_wys)` Hawaiʻi water years, because the runs share the same weather years (as in Zhang et al., 2016). Some of the yearly differences are not normally distributed, so each test was repeated with the rank-based Wilcoxon signed-rank test; the two agree on `r hr_chg_agree` of the `r nrow(hr_chg)` comparisons`r if (hr_chg_agree < nrow(hr_chg)) paste0(" (they differ only on ", paste("the", tolower(hr_meas[hr_chg[(p < 0.05) != (p_w < 0.05)]$m]), "in", c(cf1 = "Climate Future 1", cf2 = "Climate Future 2")[hr_chg[(p < 0.05) != (p_w < 0.05)]$cf], collapse = "; "), ", significant by the rank test but not by the t-test)")`. Of the `r nrow(hr_chg)` comparisons, `r sum(hr_chg$p < 0.05)` are significant, well above the one or two expected by chance.
 
-**Correcting the model's rain.** The present-day run's rain is too heavy at the catchment (`r tref("hrcm")`). Every run's daily rain is multiplied by one factor for the wet season (November-April, `r num(hr_k[wet == TRUE]$k, 2)`) and one for the dry season (May-October, `r num(hr_k[wet == FALSE]$k, 2)`). Each factor is observed mean rain at the catchment (HCDP, Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)`) divided by the present-day run's, and the same factors apply to both futures. The factors therefore also absorb the difference between the model's `r num(blk_km(hr_sf), 1)`-km block and the HCDP's `r num(blk_km(hc_sf), 1)`-km block. This is linear scaling (Lenderink et al., 2007; Teutschbein and Seibert, 2012), with seasonal instead of the usual monthly factors. Like any bias correction, it assumes the model's error stays the same in the future climate (Teutschbein and Seibert, 2012). Each future's change in seasonal totals is therefore unchanged, and the model's day-to-day sequence of rain is kept. Rain days, dry spells and heavy days are counted on the corrected rain, so thresholds such as 1 inch apply to rain at the observed scale. One factor per season corrects amounts, not the model's timing within a season: the corrected present-day run has too little rain in November and too much in April and May (`r fref("monthly")`a). Correcting month by month instead gives about the same catchment needs in all three runs at `r int(dem_gpd)` gallons a day (`r num(need[CF == "present_monthly" & gpd == dem_gpd]$acres_100, 2)`, `r num(need[CF == "cf1_monthly" & gpd == dem_gpd]$acres_100, 2)` and `r num(need[CF == "cf2_monthly" & gpd == dem_gpd]$acres_100, 2)` acres for the present-day run and the two futures, vs. `r num(need[CF == "present" & gpd == dem_gpd]$acres_100, 2)`, `r num(need[CF == "cf1" & gpd == dem_gpd]$acres_100, 2)` and `r num(need[CF == "cf2" & gpd == dem_gpd]$acres_100, 2)`).
+**Correcting the model's rain.** The present-day simulation's rain is too heavy at the catchment (`r tref("hrcm")`). Every run's daily rain is multiplied by one factor for the wet season (November-April, `r num(hr_k[wet == TRUE]$k, 2)`) and one for the dry season (May-October, `r num(hr_k[wet == FALSE]$k, 2)`). Each factor is observed mean rain at the catchment (HCDP, Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)`) divided by the present-day simulation's, and the same factors apply to both futures. The factors therefore also absorb the difference between the model's `r num(blk_km(hr_sf), 1)`-km block and the HCDP's `r num(blk_km(hc_sf), 1)`-km block. This is linear scaling (Lenderink et al., 2007; Teutschbein and Seibert, 2012), with seasonal instead of the usual monthly factors. Like any bias correction, it assumes the model's error stays the same in the future climate (Teutschbein and Seibert, 2012). Each future's change in seasonal totals is therefore unchanged, and the model's day-to-day sequence of rain is kept. Rain days, dry spells and heavy days are counted on the corrected rain, so thresholds such as 1 inch apply to rain at the observed scale. One factor per season corrects amounts, not the model's timing within a season: the corrected present-day simulation has too little rain in November and too much in April and May (`r fref("monthly")`a). **Other corrections.** Linear scaling corrects amounts only, so the present-day simulation keeps `r num(100 * (1 - bc[method == "LS"]$rain_days), 0)`% too few rain days and `r num(100 * (bc[method == "LS"]$sdii - 1), 0)`% too much rain per rain day. Two corrections that reshape the whole distribution of daily rain were tested as a check, each by season: quantile delta mapping (QDM; Cannon et al., 2015), which maps the present-day simulation onto the observed distribution of daily rain and keeps each future's own change at every quantile, and local intensity scaling (LOCI; Schmidli et al., 2006), which sets a wet-day threshold that matches the observed number of rain days and scales the rain above it. Both bring rain days and rain per rain day to within `r num(100 * max(abs(c(bc[method != "LS"]$rain_days, bc[method != "LS"]$sdii) - 1)), 0)`% of observed (`r tref("bias")`). Neither brings the dependable yield down to the `r int(yield[["observed"]])` gallons a day of observed rain, because that gap comes from the model's sequence of wet and dry years: its driest three water years in a row bring `r int(min(bc$dry3))`-`r int(max(bc$dry3))` inches with any correction, against `r int(bc_obs$dry3)` observed. The futures' losses hardly change with the correction: the dependable yield falls `r num(min(-bc$p1), 0)`-`r num(max(-bc$p1), 0)`% in <span class="cf1">Climate Future 1</span> and `r num(min(-bc$p2), 0)`-`r num(max(-bc$p2), 0)`% in <span class="cf2">Climate Future 2</span>, so this report keeps linear scaling.
 
-**Which model cells.** The results change somewhat with the model cells averaged (`r fref("cells")`). The catchment lies near the corner of four model cells. The 2 x 2 block around that corner is centred on it to within about `r int(round(hr_block_off[["b2"]], -1))` m, against `r int(round(hr_block_off[["b3"]], -1))` m for the 3 x 3 block around the nearest cell, so the 2 x 2 block is used. Every step was repeated with the nearest cell alone, the 3 x 3 block, and the three other 2 x 2 blocks that contain the nearest cell, each with its own correction. Across these, the present-day dependable yield is `r int(min(hr_cell_sens$yield0))`-`r int(max(hr_cell_sens$yield0))` gallons a day, against `r int(yield[["present"]])` with the cells used. It falls `r int(min(-hr_cell_sens[cf == "cf1"]$yield_pct))`-`r int(max(-hr_cell_sens[cf == "cf1"]$yield_pct))`% in <span class="cf1">Climate Future 1</span> and `r int(min(-hr_cell_sens[cf == "cf2"]$yield_pct))`-`r int(max(-hr_cell_sens[cf == "cf2"]$yield_pct))`% in <span class="cf2">Climate Future 2</span>, against `r int(-100 * (yield[["cf1"]] / yield[["present"]] - 1))`% and `r int(-100 * (yield[["cf2"]] / yield[["present"]] - 1))`%. With demand at each set's own present-day yield, demand goes unmet on `r int(min(hr_cell_sens[cf == "cf1"]$short))`-`r int(max(hr_cell_sens[cf == "cf1"]$short))` and `r int(min(hr_cell_sens[cf == "cf2"]$short))`-`r int(max(hr_cell_sens[cf == "cf2"]$short))` days, against `r int(hr_cell_main_short[["cf1"]])` and `r int(hr_cell_main_short[["cf2"]])` with the cells used. Both futures are drier and yield less in every case; the count of days demand goes unmet is the most sensitive result.
+```{r tab-bias}
+knitr::kable(tabs$bias, align = "lrrrrr", escape = FALSE, caption = tcap("bias", paste0("The report's correction of the climate model's rain (linear scaling) against two that reshape the distribution of daily rain, at the catchment, Hawaiʻi water years ", min(hr_wys), "-", max(hr_wys), ". Ratios: present-day simulation ÷ observed. Yield: dependable yield, gallons a day. Shortfall days: days demand is not met at today's estimated use (", int(dem_gpd), " gallons a day) ", assume("water use"), ".")))
+```
+
+One factor per season is used because single-month factors from only `r length(hr_wys)` years are noisy: here they range from `r num(min(hr_k_mon$k), 2)` (`r month.name[hr_k_mon[which.min(k)]$month]`) to `r num(max(hr_k_mon$k), 2)` (`r month.name[hr_k_mon[which.max(k)]$month]`). Correcting month by month instead gives about the same catchment needs in all three runs at `r int(dem_gpd)` gallons a day (`r num(need[CF == "present_monthly" & gpd == dem_gpd]$acres_100, 2)`, `r num(need[CF == "cf1_monthly" & gpd == dem_gpd]$acres_100, 2)` and `r num(need[CF == "cf2_monthly" & gpd == dem_gpd]$acres_100, 2)` acres for the present-day simulation and the two futures, vs. `r num(need[CF == "present" & gpd == dem_gpd]$acres_100, 2)`, `r num(need[CF == "cf1" & gpd == dem_gpd]$acres_100, 2)` and `r num(need[CF == "cf2" & gpd == dem_gpd]$acres_100, 2)`).
+
+**Which model cells.** The results change somewhat with the model cells averaged (`r fref("cells")`). The catchment lies near the corner of four model cells. The 2 x 2 block around that corner is centered on it to within about `r int(round(hr_block_off[["b2"]], -1))` m, against `r int(round(hr_block_off[["b3"]], -1))` m for the 3 x 3 block around the nearest cell, so the 2 x 2 block is used. Every step was repeated with the nearest cell alone, the 3 x 3 block, and the three other 2 x 2 blocks that contain the nearest cell, each with its own correction. Across these, the present-day dependable yield is `r int(min(hr_cell_sens$yield0))`-`r int(max(hr_cell_sens$yield0))` gallons a day, against `r int(yield[["present"]])` with the cells used. It falls `r int(min(-hr_cell_sens[cf == "cf1"]$yield_pct))`-`r int(max(-hr_cell_sens[cf == "cf1"]$yield_pct))`% in <span class="cf1">Climate Future 1</span> and `r int(min(-hr_cell_sens[cf == "cf2"]$yield_pct))`-`r int(max(-hr_cell_sens[cf == "cf2"]$yield_pct))`% in <span class="cf2">Climate Future 2</span>, against `r int(-100 * (yield[["cf1"]] / yield[["present"]] - 1))`% and `r int(-100 * (yield[["cf2"]] / yield[["present"]] - 1))`%. With demand at each set's own present-day yield, demand goes unmet on `r int(min(hr_cell_sens[cf == "cf1"]$short))`-`r int(max(hr_cell_sens[cf == "cf1"]$short))` and `r int(min(hr_cell_sens[cf == "cf2"]$short))`-`r int(max(hr_cell_sens[cf == "cf2"]$short))` days, against `r int(hr_cell_main_short[["cf1"]])` and `r int(hr_cell_main_short[["cf2"]])` with the cells used. Both futures are drier and yield less in every case; the count of days demand goes unmet is the most sensitive result.
 
 ```{r fig-cells, fig.width = figs$cells$w, fig.height = figs$cells$h, fig.cap = fcap("cells", paste0("The grid cells averaged for rain at the catchment: the nine HCDP rain-map cells (blue) and the ", nrow(hr_cells), " HRCM climate-model cells (orange), around the rain catchment (FMSS, 2026; located on Esri World Imagery), on NPS Park Tiles. Dashed line: park boundary."))}
 figs$cells$p
 ```
 
-**Tank model.** A daily yield-after-spillage model (Fewkes and Butler, 2000; Mitchell, 2007) starts with full storage. Each day the treated-water tank supplies the smaller of demand and what it holds; the day's catch goes into the raw-water tanks, which spill anything over their capacity; and the sand filters move up to `r int(filter_gpd)` gallons from the raw-water tanks into the treated tank (`hi_tank_yas()`). The dependable yield is the largest constant demand, in 50-gallon steps, met on every day of a run (`hi_dependable_yield()`). Demand varies by month (above). A fire reserve of `r int(fire_gal)` gallons stays in the treated tank and is never used for supply (NPS, 1960); overflows are counted as runs of days on which the raw-water tanks spill. Rain on the catchment is converted to gallons with a collection efficiency of `r C_eff` {{ASSUMPTION}}. Each corrected run's daily rain for Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)` goes through the model as it is, so each future carries the model's own changes in rain days, dry spells and timing. As a check, observed rain on the same days goes through the same model (`r fref("need")`, dashed line).
+**Tank model.** A daily yield-after-spillage model (Fewkes and Butler, 2000; Mitchell, 2007) starts with full storage. Each day the treated-water tank supplies the smaller of demand and what it holds; the day's catch goes into the raw-water tanks, which spill anything over their capacity; and the sand filters move up to `r int(filter_gpd)` gallons from the raw-water tanks into the treated tank (`hi_tank_yas()`). The dependable yield is the largest constant demand, in 50-gallon steps, met on every day of a run (`hi_dependable_yield()`). Demand varies by month (above). A fire reserve of `r int(fire_gal)` gallons stays in the treated tank and is never used for supply (NPS, 1960); overflows are counted as runs of days on which the raw-water tanks spill. Rain on the catchment is converted to gallons with a collection efficiency of `r C_eff` {{ASSUMPTION}}. Each corrected run's daily rain for Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)` goes through the model as it is, so each future carries the model's own changes in rain days, dry spells and timing. As a check, observed rain on the same days goes through the same model (`r fref("need")`, dashed line). `r fref("storage_fut")` repeats `r fref("storage")` at the late-century use of the mid and high visitation trajectories.
+
+```{r fig-storage-fut, fig.width = figs$storage_fut$w, fig.height = figs$storage_fut$h, fig.cap = fcap("storage_fut", paste0("Lowest level the tanks reach in each month of the model runs, as in ", fref("storage"), ", at late-century use (2080-2099 average) if visits rise to their 1990-2009 average (left) or to their record (right). ", assume("water use"), " Crosses: months the tanks run dry."))}
+figs$storage_fut$p
+```
 
 **Strengths.**
 
@@ -1083,12 +1296,12 @@ figs$cells$p
 - **Two futures, both from one model.** Each future is a single run driven by the average of 12 global models (Wang, 2017), so the range across climate models is not shown, and both futures are for 2080-2099 (NPS, 2023).
 - **Same weather years.** The future runs replay 1990-2009 weather in a warmer climate, so changes in El Niño or in the sequence of wet and dry years cannot appear (Zhang et al., 2016).
 - **`r length(hr_wys)` years, ending in `r max(hr_wys)`.** The runs cover Hawaiʻi water years `r min(hr_wys)`-`r max(hr_wys)` only, so droughts since then are not in them.
-- **The model's droughts are milder than the real ones.** Its daily rain follows the real weather only loosely (correlation `r num(hr_skill$r_day, 2)` day by day, `r num(hr_skill$r_wy, 2)` water year by water year), and its driest three Hawaiʻi water years in a row bring `r int(hr_skill$min3_model / 25.4)` inches against `r int(hr_skill$min3_obs / 25.4)` observed. Over the same years, observed rain needs `r num(need[CF == "observed" & gpd == dem_gpd]$acres_100, 1)` acres to supply `r int(dem_gpd)` gallons a day, the present-day run `r num(need[CF == "present" & gpd == dem_gpd]$acres_100, 1)`. The model's acres are therefore low; the change between runs is the more reliable result.
-- **The correction fixes amounts only.** After correction the present-day run still has `r num(100 * (1 - hr_bias[m == "rain_days"]$ratio), 0)`% too few rain days, `r num(100 * (hr_bias[m == "sdii"]$ratio - 1), 0)`% too much rain per rain day, and the model's errors in timing within each season (`r fref("monthly")`a).
-- **Estimated water use; a damaged catchment.** The system's water use is not metered, so it is built from its users, with assumed numbers of residents and of visitors stopping at headquarters, and a visitor rate set by the overflows the park reports. The catchment's area comes from FMSS (2026) and its location from aerial imagery. The 2026 storm damage to the catchment (about 60%; Haleakalā National Park staff, personal communication, 2026) is not modelled; until it is rebuilt, the system catches less than modelled here.
+- **The model's droughts are milder than the real ones.** Its daily rain follows the real weather only loosely (correlation `r num(hr_skill$r_day, 2)` day by day, `r num(hr_skill$r_wy, 2)` water year by water year), and its driest three Hawaiʻi water years in a row bring `r int(hr_skill$min3_model / 25.4)` inches against `r int(hr_skill$min3_obs / 25.4)` observed. Over the same years, observed rain needs `r num(need[CF == "observed" & gpd == dem_gpd]$acres_100, 1)` acres to supply `r int(dem_gpd)` gallons a day, the present-day simulation `r num(need[CF == "present" & gpd == dem_gpd]$acres_100, 1)`. The model's acres are therefore low; the change between runs is the more reliable result.
+- **The correction fixes amounts only.** After correction the present-day simulation still has `r num(100 * (1 - hr_bias[m == "rain_days"]$ratio), 0)`% too few rain days, `r num(100 * (hr_bias[m == "sdii"]$ratio - 1), 0)`% too much rain per rain day, and the model's errors in timing within each season (`r fref("monthly")`a).
+- **Estimated water use; a damaged catchment.** No meter records of the system's water use were available, so use is built from its users, with assumed numbers of residents and of visitors stopping at headquarters, and a visitor rate set by the overflows the park reports. The catchment's area comes from FMSS (2026) and its location from aerial imagery (Esri, 2026). The 2026 storm damage to the catchment (about 60%; Haleakalā National Park staff, personal communication, 2026) is not modeled; until it is rebuilt, the system catches less than modeled here.
 - **What the tank model leaves out.** Overflow and losses in intense rain, evaporation from the tanks, treatment and distribution losses, and the second source and timing of the visitor center haul.
 
-**Code: data, analysis and figures.**
+**Code: data, analysis and figures.**`r if (!knitr::is_html_output()) " The code is shown in the HTML version of this report and is in HALE_Summit_WSVA_Processing.Rmd."`
 
-```{r code-processing, ref.label = c("proc-download", "proc-systems", "proc-observed", "proc-gauges", "proc-hrcm", "proc-futures", "proc-demand", "proc-tank", "proc-storms", "proc-figures", "proc-tables"), eval = FALSE, echo = TRUE}
+```{r code-processing, ref.label = c("proc-download", "proc-systems", "proc-observed", "proc-gauges", "proc-hrcm", "proc-futures", "proc-demand", "proc-tank", "proc-storms", "proc-figures", "proc-tables"), eval = FALSE, echo = knitr::is_html_output()}
 ```
